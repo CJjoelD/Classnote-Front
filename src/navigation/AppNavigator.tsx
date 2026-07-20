@@ -9,7 +9,6 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { RootStackParamList, AuthStackParamList, MainTabParamList } from './types';
 
-// Importar pantallas
 import { SplashScreen } from '../screens/SplashScreen';
 import { LoginScreen } from '../screens/LoginScreen';
 import { RegisterScreen } from '../screens/RegisterScreen';
@@ -21,12 +20,13 @@ import { ClassDetailScreen } from '../screens/ClassDetailScreen';
 import { TasksScreen } from '../screens/TasksScreen';
 import { CalendarScreen } from '../screens/CalendarScreen';
 import { ProfileScreen } from '../screens/ProfileScreen';
+import { CompanyAdminScreen } from '../screens/CompanyAdminScreen';
+import { PrivacyConsentScreen, checkPrivacyAccepted } from '../screens/PrivacyConsentScreen';
 
 const RootStack = createNativeStackNavigator<RootStackParamList>();
 const AuthStack = createNativeStackNavigator<AuthStackParamList>();
 const Tab = createBottomTabNavigator<MainTabParamList>();
 
-// Pila de navegación para usuarios no autenticados
 const AuthNavigator = () => {
   const { colors } = useTheme();
   return (
@@ -42,7 +42,6 @@ const AuthNavigator = () => {
   );
 };
 
-// Barra de pestañas inferior de Estudiante (Spotify bottom tab bar style)
 const MainTabNavigator = () => {
   const { colors } = useTheme();
   return (
@@ -59,27 +58,16 @@ const MainTabNavigator = () => {
         },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.textMuted,
-        tabBarIcon: ({ focused, color, size }) => {
+        tabBarIcon: ({ focused, color }) => {
           let iconName: keyof typeof Ionicons.glyphMap = 'home-outline';
-
-          if (route.name === 'Inicio') {
-            iconName = focused ? 'home' : 'home-outline';
-          } else if (route.name === 'Grabar') {
-            iconName = focused ? 'mic' : 'mic-outline';
-          } else if (route.name === 'Clases') {
-            iconName = focused ? 'musical-notes' : 'musical-notes-outline';
-          } else if (route.name === 'Tareas') {
-            iconName = focused ? 'checkbox' : 'checkbox-outline';
-          } else if (route.name === 'Calendario') {
-            iconName = focused ? 'calendar' : 'calendar-outline';
-          }
-
+          if (route.name === 'Inicio') iconName = focused ? 'home' : 'home-outline';
+          else if (route.name === 'Grabar') iconName = focused ? 'mic' : 'mic-outline';
+          else if (route.name === 'Clases') iconName = focused ? 'musical-notes' : 'musical-notes-outline';
+          else if (route.name === 'Tareas') iconName = focused ? 'checkbox' : 'checkbox-outline';
+          else if (route.name === 'Calendario') iconName = focused ? 'calendar' : 'calendar-outline';
           return <Ionicons name={iconName} size={22} color={color} />;
         },
-        tabBarLabelStyle: {
-          fontSize: 11,
-          fontWeight: '600',
-        },
+        tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
       })}
     >
       <Tab.Screen name="Inicio" component={HomeScreen} />
@@ -91,7 +79,6 @@ const MainTabNavigator = () => {
   );
 };
 
-// Barra de pestañas inferior de Empresa (Clases/Minutas Administrativas)
 const CompanyTabNavigator = () => {
   const { colors } = useTheme();
   return (
@@ -108,27 +95,16 @@ const CompanyTabNavigator = () => {
         },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.textMuted,
-        tabBarIcon: ({ focused, color, size }) => {
+        tabBarIcon: ({ focused, color }) => {
           let iconName: keyof typeof Ionicons.glyphMap = 'business-outline';
-
-          if (route.name === 'Inicio') {
-            iconName = focused ? 'business' : 'business-outline';
-          } else if (route.name === 'Grabar') {
-            iconName = focused ? 'mic' : 'mic-outline';
-          } else if (route.name === 'Clases') {
-            iconName = focused ? 'briefcase' : 'briefcase-outline';
-          } else if (route.name === 'Tareas') {
-            iconName = focused ? 'checkbox' : 'checkbox-outline';
-          } else if (route.name === 'Calendario') {
-            iconName = focused ? 'calendar' : 'calendar-outline';
-          }
-
+          if (route.name === 'Inicio') iconName = focused ? 'business' : 'business-outline';
+          else if (route.name === 'Grabar') iconName = focused ? 'mic' : 'mic-outline';
+          else if (route.name === 'Clases') iconName = focused ? 'briefcase' : 'briefcase-outline';
+          else if (route.name === 'Tareas') iconName = focused ? 'checkbox' : 'checkbox-outline';
+          else if (route.name === 'Calendario') iconName = focused ? 'calendar' : 'calendar-outline';
           return <Ionicons name={iconName} size={22} color={color} />;
         },
-        tabBarLabelStyle: {
-          fontSize: 11,
-          fontWeight: '600',
-        },
+        tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
       })}
     >
       <Tab.Screen name="Inicio" component={CompanyHomeScreen} options={{ tabBarLabel: 'Inicio Corp.' }} />
@@ -140,40 +116,67 @@ const CompanyTabNavigator = () => {
   );
 };
 
+const LoadingScreen = () => {
+  const { colors } = useTheme();
+  return (
+    <View style={[styles.loadingContainer, { backgroundColor: colors.background }]}>
+      <ActivityIndicator size="large" color={colors.accent} />
+    </View>
+  );
+};
+
 export const AppNavigator = () => {
-  const { userToken, userRole, isLoading } = useAuth();
+  const { userToken, userRole, userData, isLoading } = useAuth();
   const { colors, isDark } = useTheme();
   const [showSplash, setShowSplash] = useState(true);
+  const [privacyAccepted, setPrivacyAccepted] = useState<boolean | null>(null);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setShowSplash(false);
-    }, 2500); // 2.5 seconds splash screen
+    const timer = setTimeout(() => setShowSplash(false), 2500);
     return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
-    if (Platform.OS === 'web') {
-      document.body.style.backgroundColor = colors.background;
-      document.documentElement.style.backgroundColor = colors.background;
-      const rootEl = document.getElementById('root');
-      if (rootEl) {
-        rootEl.style.backgroundColor = colors.background;
-      }
-    }
-  }, [colors.background]);
+    if (showSplash) return;
 
-  if (showSplash) {
-    return <SplashScreen />;
+    if (!userToken) {
+      setPrivacyAccepted(null);
+      return;
+    }
+
+    if (userData?.id) {
+      setPrivacyAccepted(null);
+      checkPrivacyAccepted(userData.id).then(setPrivacyAccepted);
+    }
+  }, [showSplash, userToken, userData?.id]);
+
+  if (showSplash) return <SplashScreen />;
+  if (isLoading) return <LoadingScreen />;
+
+  if (!userToken) {
+    return (
+      <>
+        <StatusBar style={isDark ? 'light' : 'dark'} />
+        <NavigationContainer>
+          <RootStack.Navigator
+            screenOptions={{
+              headerShown: false,
+              contentStyle: { backgroundColor: colors.background },
+            }}
+          >
+            <RootStack.Screen name="AuthStack" component={AuthNavigator} />
+          </RootStack.Navigator>
+        </NavigationContainer>
+      </>
+    );
   }
 
-  // Pantalla de carga al bootear o recuperar la sesión
-  if (isLoading) {
-    return (
-      <View style={[styles.loadingContainer, { backgroundColor: colors.background }]}>
-        <ActivityIndicator size="large" color={colors.accent} />
-      </View>
-    );
+  if (privacyAccepted === false && userData?.id) {
+    return <PrivacyConsentScreen userId={userData.id} onAccepted={() => setPrivacyAccepted(true)} />;
+  }
+
+  if (privacyAccepted === null) {
+    return <LoadingScreen />;
   }
 
   return (
@@ -186,30 +189,33 @@ export const AppNavigator = () => {
             contentStyle: { backgroundColor: colors.background },
           }}
         >
-          {userToken === null ? (
-            // Flujo de login
-            <RootStack.Screen name="AuthStack" component={AuthNavigator} />
-          ) : (
-            // Flujo de aplicación autenticada
-            <>
-              <RootStack.Screen 
-                name="MainTabs" 
-                component={userRole === 'company' ? CompanyTabNavigator : MainTabNavigator} 
-              />
-              <RootStack.Screen 
-                name="ClassDetail" 
-                component={ClassDetailScreen} 
-                options={{
-                  headerShown: true,
-                  headerStyle: { backgroundColor: colors.surface },
-                  headerTintColor: colors.text,
-                  headerTitleStyle: { fontWeight: 'bold' },
-                  headerShadowVisible: false,
-                }}
-              />
-              <RootStack.Screen name="Profile" component={ProfileScreen} />
-            </>
-          )}
+          <RootStack.Screen
+            name="MainTabs"
+            component={userRole === 'company' ? CompanyTabNavigator : MainTabNavigator}
+          />
+          <RootStack.Screen
+            name="ClassDetail"
+            component={ClassDetailScreen}
+            options={{
+              headerShown: true,
+              headerStyle: { backgroundColor: colors.surface },
+              headerTintColor: colors.text,
+              headerTitleStyle: { fontWeight: 'bold' },
+              headerShadowVisible: false,
+            }}
+          />
+          <RootStack.Screen name="Profile" component={ProfileScreen} />
+          <RootStack.Screen
+            name="CompanyAdmin"
+            component={CompanyAdminScreen}
+            options={{
+              headerShown: true,
+              headerStyle: { backgroundColor: colors.surface },
+              headerTintColor: colors.text,
+              headerTitleStyle: { fontWeight: 'bold' },
+              headerShadowVisible: false,
+            }}
+          />
         </RootStack.Navigator>
       </NavigationContainer>
     </>

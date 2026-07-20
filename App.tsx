@@ -3,6 +3,7 @@ import { Platform, Alert } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider } from './src/context/AuthContext';
 import { ThemeProvider } from './src/context/ThemeContext';
+import { ToastProvider } from './src/components/Toast';
 import { AppNavigator } from './src/navigation/AppNavigator';
 
 // Polyfill para Alert.alert en plataforma Web
@@ -34,7 +35,9 @@ export default function App() {
     <SafeAreaProvider>
       <ThemeProvider>
         <AuthProvider>
-          <AppNavigator />
+          <ToastProvider>
+            <AppNavigator />
+          </ToastProvider>
         </AuthProvider>
       </ThemeProvider>
     </SafeAreaProvider>

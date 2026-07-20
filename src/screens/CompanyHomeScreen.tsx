@@ -10,6 +10,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { useNavigation } from '@react-navigation/native';
 import { Card } from '../components/Card';
 import { LinearGradient } from 'expo-linear-gradient';
 
@@ -27,6 +28,7 @@ interface MeetingMinute {
 export const CompanyHomeScreen: React.FC = () => {
   const { userData, logout } = useAuth();
   const { theme, colors, toggleTheme, isDark } = useTheme();
+  const navigation = useNavigation();
   const [activeTab, setActiveTab] = useState<'overview' | 'departments'>('overview');
   const [selectedDept, setSelectedDept] = useState<{ name: string; hours: string } | null>({
     name: 'Tecnología',
@@ -120,7 +122,7 @@ export const CompanyHomeScreen: React.FC = () => {
                 color={colors.textMuted}
               />
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => (navigation as any).navigate('Profile')} style={styles.headerIconBtn} activeOpacity={0.7}>
+            <TouchableOpacity onPress={() => (navigation as any).navigate('CompanyAdmin')} style={styles.headerIconBtn} activeOpacity={0.7}>
               <Ionicons name="person-circle-outline" size={24} color={colors.textMuted} />
             </TouchableOpacity>
             <TouchableOpacity onPress={logout} style={styles.headerIconBtn} activeOpacity={0.7}>

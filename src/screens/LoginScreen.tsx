@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,11 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../components/Toast';
 import { AuthStackScreenProps } from '../navigation/types';
 import { CustomButton } from '../components/CustomButton';
 import { CustomInput } from '../components/CustomInput';
@@ -20,6 +20,7 @@ import { Card } from '../components/Card';
 export const LoginScreen: React.FC<AuthStackScreenProps<'Login'>> = ({ navigation }) => {
   const { login, loginWithSocial } = useAuth();
   const { theme, colors, toggleTheme, isDark } = useTheme();
+  const { toast: showToast } = useToast();
   const [email, setEmail] = useState('correo@universidad.edu');
   const [password, setPassword] = useState('password123');
   const [selectedRole, setSelectedRole] = useState<'student' | 'company'>('student');
@@ -50,46 +51,35 @@ export const LoginScreen: React.FC<AuthStackScreenProps<'Login'>> = ({ navigatio
     return isValid;
   };
 
-  const handleLogin = async () => {
-    if (!validate()) return;
+  const handleLogin = useCallback(async () => {
+    if (!validate() || loading) return;
 
     setLoading(true);
     try {
       await login(email, password, selectedRole);
+      showToast('success', 'Sesión iniciada correctamente');
     } catch (error: any) {
-      const errorMessage = error.response?.data?.message || 'Usuario o contraseña incorrectos. Inténtalo de nuevo.';
-      Alert.alert(
-        'Error de Autenticación',
-        errorMessage
-      );
+      const msg = error.response?.data?.message || 'Usuario o contraseña incorrectos.';
+      showToast('error', msg);
     } finally {
       setLoading(false);
     }
-  };
+  }, [email, password, selectedRole, loading]);
 
-  const handleSocialLogin = async (provider: 'google' | 'facebook') => {
+  const handleSocialLogin = useCallback(async (provider: 'google' | 'facebook') => {
+    if (loading) return;
+
     setLoading(true);
     try {
-      // Flujo Social de Joel: 
-      // Abre autenticación nativa y obtiene token. Simulamos la respuesta de Firebase.
       const mockFirebaseIdToken = `mock-firebase-id-token-for-${provider}`;
-      
-      // Conexión Backend: Envía este idToken al backend local
       await loginWithSocial(provider, mockFirebaseIdToken);
-      
-      Alert.alert(
-        'Acceso Exitoso',
-        `Te has autenticado correctamente usando tu cuenta de ${provider.toUpperCase()}.`
-      );
+      showToast('success', `Sesión iniciada con ${provider.toUpperCase()}`);
     } catch (error: any) {
-      Alert.alert(
-        'Error de Red Social',
-        error.message || `No se pudo iniciar sesión con ${provider.toUpperCase()} en este momento.`
-      );
+      showToast('error', error.message || `No se pudo iniciar sesión con ${provider.toUpperCase()}`);
     } finally {
       setLoading(false);
     }
-  };
+  }, [loading]);
 
   return (
     <KeyboardAvoidingView

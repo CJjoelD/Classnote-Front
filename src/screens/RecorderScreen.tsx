@@ -1,1318 +1,835 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   SafeAreaView,
   TouchableOpacity,
-  Alert,
   ActivityIndicator,
-  TextInput,
-  KeyboardAvoidingView,
-  Platform,
   ScrollView,
-  Modal,
-  Dimensions,
+  Animated,
+  Easing,
 } from 'react-native';
-import { Audio } from 'expo-av';
 import { Ionicons } from '@expo/vector-icons';
+import { Audio } from 'expo-av';
 import { MainTabScreenProps } from '../navigation/types';
-import api, { classService, deviceService } from '../services/api';
+import { classService, deviceService, Device } from '../services/api';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { Card } from '../components/Card';
-import { CustomButton } from '../components/CustomButton';
+
+const WAVE_BARS = 30;
+const POLL_INTERVAL_MS = 2000;
+const CONSECUTIVE_MISSES_THRESHOLD = 3;
+
+type DeviceState = 'disconnected' | 'ready' | 'recording' | 'uploading' | 'processing' | 'finished';
+
+const STATE_COLORS: Record<DeviceState, string> = {
+  disconnected: '#9E9E9E',
+  ready: '#1DB954',
+  recording: '#FF3333',
+  uploading: '#FFA000',
+  processing: '#3D5AFE',
+  finished: '#1DB954',
+};
+
+const STATE_LABELS: Record<DeviceState, string> = {
+  disconnected: 'Desconectado',
+  ready: 'Listo',
+  recording: 'Grabando',
+  uploading: 'Subiendo audio',
+  processing: 'Procesando IA',
+  finished: 'Clase creada',
+};
+
+const PIPELINE_STEPS = ['Grabando', 'Subiendo', 'Transcribiendo', 'IA', 'Listo'];
+const PIPELINE_ICONS: any[] = ['mic', 'cloud-upload', 'document-text', 'sparkles', 'checkmark-done'];
+const PIPELINE_COMPLETED_ICONS: any[] = ['checkmark-circle', 'checkmark-circle', 'checkmark-circle', 'checkmark-circle', 'checkmark-done'];
+
+const findClassNoteBox = (devices: Device[]): Device | undefined =>
+  devices.find(d => d.deviceId === 'ClassNote_Box_01' || d.name === 'ClassNote Box');
+
+const getSmartTitle = (item: any): string => {
+  if (item.title && !item.title.startsWith('http') && item.title.length > 4) return item.title;
+  const dateStr = item.date || '';
+  return `Grabación ${dateStr}`;
+};
 
 export const RecorderScreen: React.FC<MainTabScreenProps<'Grabar'>> = ({ navigation }) => {
   const { colors, isDark } = useTheme();
   const { userRole } = useAuth();
-  
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
-  const [permissionResponse, requestPermission] = Audio.usePermissions();
-  const [recordStatus, setRecordStatus] = useState<'idle' | 'recording' | 'paused' | 'stopped'>('idle');
-  const [durationMillis, setDurationMillis] = useState(0);
-  const [audioUri, setAudioUri] = useState<string | null>(null);
-  const [classTitle, setClassTitle] = useState('');
-  const [isUploading, setIsUploading] = useState(false);
-  const [isEsp32Connected, setIsEsp32Connected] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
 
-  // Estados para grabaciones recientes y transcripciones inline
+  const [deviceState, setDeviceState] = useState<DeviceState>('disconnected');
+  const [boxDevice, setBoxDevice] = useState<Device | null>(null);
+  const [lastHeartbeatAgo, setLastHeartbeatAgo] = useState('--');
+
   const [recentClasses, setRecentClasses] = useState<any[]>([]);
   const [expandedClassId, setExpandedClassId] = useState<string | null>(null);
-  const [classDetails, setClassDetails] = useState<{[key: string]: any}>({});
+  const [classDetails, setClassDetails] = useState<{ [key: string]: any }>({});
   const [loadingTranscriptId, setLoadingTranscriptId] = useState<string | null>(null);
-  const [processingClassId, setProcessingClassId] = useState<string | null>(null);
+  const [lastCreatedClassId, setLastCreatedClassId] = useState<string | null>(null);
 
+  const [audioPlayingId, setAudioPlayingId] = useState<string | null>(null);
+  const [audioSound, setAudioSound] = useState<any>(null);
+  const [audioPosition, setAudioPosition] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [audioLoadingId, setAudioLoadingId] = useState<string | null>(null);
+
+  const [recordingDuration, setRecordingDuration] = useState(0);
+  const [completionStep, setCompletionStep] = useState(-1);
+  const [initialLoading, setInitialLoading] = useState(true);
+
+  const hasInitialFetched = useRef(false);
+  const consecutiveMisses = useRef(0);
   const timerRef = useRef<any>(null);
+  const pollRef = useRef<any>(null);
+  const classesPollRef = useRef<any>(null);
+  const completionTimerRef = useRef<any>(null);
 
-  const checkEsp32Connection = async (isInitial = false) => {
-    if (isInitial) setIsConnecting(true);
-    try {
-      const devices = await deviceService.getDevices();
-      
-      // Check for any device with a recent heartbeat (within 90s), regardless of status field
-      const myDevice = devices.find((d: any) =>
-        d.lastSeenAt && Date.now() - new Date(d.lastSeenAt).getTime() < 90_000
-      );
-      
-      setIsEsp32Connected(!!myDevice);
-    } catch {
-      setIsEsp32Connected(false);
-    } finally {
-      if (isInitial) setIsConnecting(false);
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const waveAnims = useRef(Array.from({ length: WAVE_BARS }, () => new Animated.Value(0.3))).current;
+  const statusDotScale = useRef(new Animated.Value(1)).current;
+  const completionAnims = useRef(Array.from({ length: 5 }, () => new Animated.Value(0))).current;
+  const finishedCheckScale = useRef(new Animated.Value(0)).current;
+  const recordingStartRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, { toValue: 1.06, duration: 1200, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        Animated.timing(pulseAnim, { toValue: 1, duration: 1200, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+      ])
+    ).start();
+  }, []);
+
+  useEffect(() => {
+    if (deviceState === 'recording' || deviceState === 'uploading' || deviceState === 'processing') {
+      Animated.loop(
+        Animated.sequence([
+          Animated.timing(statusDotScale, { toValue: 1.3, duration: 500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+          Animated.timing(statusDotScale, { toValue: 1, duration: 500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        ])
+      ).start();
+    } else {
+      statusDotScale.setValue(1);
     }
+  }, [deviceState]);
+
+  useEffect(() => {
+    const animations = waveAnims.map((anim) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.timing(anim, { toValue: Math.random() * 0.7 + 0.3, duration: 300 + Math.random() * 400, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+          Animated.timing(anim, { toValue: 0.2, duration: 300 + Math.random() * 400, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        ])
+      )
+    );
+    if (deviceState === 'recording' || deviceState === 'uploading' || deviceState === 'processing') {
+      animations.forEach(a => a.start());
+    } else {
+      animations.forEach(a => a.stop());
+      waveAnims.forEach(a => a.setValue(0.3));
+    }
+    return () => animations.forEach(a => a.stop());
+  }, [deviceState]);
+
+  useEffect(() => {
+    if (deviceState !== 'finished') {
+      completionAnims.forEach(a => a.setValue(0));
+      setCompletionStep(-1);
+      finishedCheckScale.setValue(0);
+      return;
+    }
+    Animated.sequence([
+      Animated.delay(200),
+      Animated.spring(finishedCheckScale, { toValue: 1, friction: 4, tension: 60, useNativeDriver: true }),
+    ]).start();
+    completionAnims.forEach((anim, i) => {
+      Animated.timing(anim, { toValue: 1, duration: 350, delay: i * 500, useNativeDriver: true }).start();
+    });
+    const timers: any[] = [];
+    for (let i = 0; i < 5; i++) {
+      timers.push(setTimeout(() => setCompletionStep(i), (i + 1) * 500));
+    }
+    return () => timers.forEach(t => clearTimeout(t));
+  }, [deviceState]);
+
+  const startTimer = useCallback(() => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => setRecordingDuration(prev => prev + 1000), 1000);
+  }, []);
+
+  const stopTimer = useCallback(() => {
+    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+  }, []);
+
+  const formatTime = (millis: number) => {
+    const totalSeconds = Math.floor(millis / 1000);
+    const m = Math.floor(totalSeconds / 60);
+    const s = totalSeconds % 60;
+    return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
-  const handleEsp32Action = () => {
-    (navigation as any).navigate('Profile');
-  };
-
-  const fetchRecentClasses = async () => {
+  const fetchRecentClasses = useCallback(async () => {
     try {
       const data = await classService.getClasses();
-      setRecentClasses(data.slice(0, 5)); // Mostrar las 5 grabaciones más recientes
+      setRecentClasses(data.slice(0, 10));
     } catch (err) {
       console.error('Error al cargar grabaciones recientes:', err);
     }
-  };
+  }, []);
+
+  const syncDeviceState = useCallback((device: Device | null, prevState: DeviceState): DeviceState => {
+    if (!device || !device.isOnline) {
+      stopTimer();
+      recordingStartRef.current = null;
+      consecutiveMisses.current = 0;
+      return 'disconnected';
+    }
+
+    consecutiveMisses.current = 0;
+    const recState = device.recordingState;
+
+    if (recState === 'recording') {
+      if (prevState !== 'recording') {
+        recordingStartRef.current = Date.now();
+        startTimer();
+      }
+      return 'recording';
+    }
+    if (recState === 'uploading') return 'uploading';
+    if (recState === 'processing') return 'processing';
+
+    if (recState === 'idle' || !recState) {
+      if (prevState === 'recording' || prevState === 'uploading' || prevState === 'processing') {
+        stopTimer();
+        recordingStartRef.current = null;
+        return 'finished';
+      }
+      return 'ready';
+    }
+
+    return prevState;
+  }, [startTimer, stopTimer]);
+
+  const pollDevice = useCallback(async () => {
+    try {
+      const devices = await deviceService.getDevices();
+      const device = findClassNoteBox(devices);
+      setBoxDevice(device || null);
+
+      if (device && device.lastSeenAt) {
+        const lastSeenMs = new Date(device.lastSeenAt).getTime();
+        const secsAgo = Math.floor((Date.now() - lastSeenMs) / 1000);
+        if (secsAgo < 5) setLastHeartbeatAgo('Ahora');
+        else if (secsAgo < 60) setLastHeartbeatAgo(`Hace ${secsAgo}s`);
+        else setLastHeartbeatAgo(`Hace ${Math.floor(secsAgo / 60)}m`);
+      } else {
+        setLastHeartbeatAgo('--');
+      }
+
+      if (!hasInitialFetched.current) {
+        hasInitialFetched.current = true;
+        setDeviceState(syncDeviceState(device ?? null, 'disconnected'));
+        setTimeout(() => setInitialLoading(false), 600);
+        return;
+      }
+
+      if (!device || !device.isOnline) {
+        consecutiveMisses.current++;
+        if (consecutiveMisses.current >= CONSECUTIVE_MISSES_THRESHOLD) {
+          setDeviceState('disconnected');
+        }
+        return;
+      }
+
+      consecutiveMisses.current = 0;
+      setDeviceState(prev => syncDeviceState(device ?? null, prev));
+    } catch {
+      consecutiveMisses.current++;
+      if (consecutiveMisses.current >= CONSECUTIVE_MISSES_THRESHOLD) {
+        setDeviceState('disconnected');
+      }
+    }
+  }, [syncDeviceState]);
+
+  useEffect(() => {
+    fetchRecentClasses();
+    pollDevice();
+
+    pollRef.current = setInterval(pollDevice, POLL_INTERVAL_MS);
+    classesPollRef.current = setInterval(fetchRecentClasses, 12_000);
+
+    return () => {
+      clearInterval(pollRef.current);
+      clearInterval(classesPollRef.current);
+      stopTimer();
+      if (completionTimerRef.current) clearInterval(completionTimerRef.current);
+    };
+  }, [pollDevice, fetchRecentClasses, stopTimer]);
+
+  useEffect(() => {
+    if (deviceState !== 'finished') return;
+    completionTimerRef.current = setTimeout(() => {
+      setDeviceState('ready');
+    }, 8000);
+    return () => { if (completionTimerRef.current) clearTimeout(completionTimerRef.current); };
+  }, [deviceState]);
 
   const toggleTranscript = async (classId: string) => {
-    if (expandedClassId === classId) {
-      setExpandedClassId(null);
-      return;
-    }
-
-    if (classDetails[classId]) {
-      setExpandedClassId(classId);
-      return;
-    }
-
+    if (expandedClassId === classId) { setExpandedClassId(null); return; }
+    if (classDetails[classId]) { setExpandedClassId(classId); return; }
     setLoadingTranscriptId(classId);
     try {
       const detail = await classService.getClassDetail(classId);
       setClassDetails(prev => ({ ...prev, [classId]: detail }));
       setExpandedClassId(classId);
-    } catch (err) {
-      console.error('Error al cargar detalle de clase:', err);
-      Alert.alert('Error', 'No se pudo cargar la transcripción del servidor.');
-    } finally {
-      setLoadingTranscriptId(null);
-    }
+    } catch {}
+    finally { setLoadingTranscriptId(null); }
   };
 
-  const handleDeleteClass = (classId: string, title: string) => {
-    Alert.alert(
-      'Eliminar grabación',
-      `Se eliminará “${title}”, su audio, transcripción, resumen y tareas asociadas. Esta acción no se puede deshacer.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Eliminar',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await classService.deleteClass(classId);
-              setRecentClasses((current) => current.filter((item) => item.id !== classId));
-              setExpandedClassId((current) => current === classId ? null : current);
-              Alert.alert('Grabación eliminada', 'La grabación y su análisis fueron eliminados.');
-            } catch (error: any) {
-              Alert.alert('No se pudo eliminar', error?.response?.data?.message || 'Inténtalo nuevamente.');
-            }
-          },
-        },
-      ]
-    );
+  const getAudioUrl = (audioUrl: string) => {
+    if (!audioUrl) return '';
+    if (audioUrl.startsWith('http')) return audioUrl;
+    const serverRoot = (process.env.EXPO_PUBLIC_API_URL || 'http://localhost:5000/api').replace('/api', '');
+    return `${serverRoot}${audioUrl}`;
   };
 
-  // Cargar grabaciones al montar y polling periódico para ESP32 + refresh de clases
-  useEffect(() => {
-    fetchRecentClasses();
-    checkEsp32Connection(true);
-
-    // Polling cada 15 segundos para detectar conexión/desconexión del ESP32
-    const esp32Interval = setInterval(() => {
-      checkEsp32Connection(false);
-    }, 15_000);
-
-    // Refresh grabaciones recientes cada 15s para detectar cambios de estado
-    const classesInterval = setInterval(() => {
-      fetchRecentClasses();
-    }, 15_000);
-
-    return () => {
-      clearInterval(esp32Interval);
-      clearInterval(classesInterval);
-    };
-  }, []);
-
-  // Polling para detectar cuando termina el procesamiento de una clase
-  useEffect(() => {
-    if (!processingClassId) return;
-
-    const checkProcessingStatus = setInterval(async () => {
+  const handlePlayAudio = async (classId: string, audioUrl: string) => {
+    if (audioPlayingId === classId && audioSound) {
       try {
-        const detail = await classService.getClassDetail(processingClassId);
-        if (detail.status === 'Listo') {
-          setProcessingClassId(null);
-          fetchRecentClasses();
-          Alert.alert(
-            'Procesamiento Completado',
-            'Tu grabación ha sido procesada por la IA. Ya puedes ver el resumen, tareas y flashcards.',
-            [{ text: 'Ver ahora', onPress: () => {} }]
-          );
-        } else if (detail.status === 'Pendiente') {
-          // Error en procesamiento
-          setProcessingClassId(null);
-          Alert.alert(
-            'Error en Procesamiento',
-            'Hubo un error al procesar tu grabación. Por favor, intenta de nuevo.'
-          );
-        }
-      } catch (err) {
-        console.error('Error al verificar estado de procesamiento:', err);
-      }
-    }, 5_000); // Verificar cada 5 segundos
-
-    // Timeout después de 5 minutos
-    const timeout = setTimeout(() => {
-      setProcessingClassId(null);
-      Alert.alert(
-        'Tiempo de espera agotado',
-        'El procesamiento está tomando más tiempo del esperado. Verifica la lista de grabaciones más tarde.'
-      );
-    }, 5 * 60 * 1000);
-
-    return () => {
-      clearInterval(checkProcessingStatus);
-      clearTimeout(timeout);
-    };
-  }, [processingClassId]);
-
-  // Liberar recursos al desmontar el componente
-  useEffect(() => {
-    return () => {
-      stopTimer();
-      if (recording) {
-        recording.stopAndUnloadAsync().catch(() => {});
-      }
-    };
-  }, [recording]);
-
-  // Manejador del temporizador local
-  const startTimer = () => {
-    stopTimer();
-    timerRef.current = setInterval(() => {
-      setDurationMillis((prev) => prev + 1000);
-    }, 1000);
-  };
-
-  const stopTimer = () => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
-  const formatTime = (millis: number) => {
-    const totalSeconds = Math.floor(millis / 1000);
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    
-    const displayMinutes = minutes < 10 ? `0${minutes}` : `${minutes}`;
-    const displaySeconds = seconds < 10 ? `0${seconds}` : `${seconds}`;
-    
-    return `${displayMinutes}:${displaySeconds}`;
-  };
-
-  // Iniciar la grabación con permisos
-  const startRecording = async () => {
-    try {
-      // Consulta el permiso nativo directamente. El estado del hook puede tardar un render
-      // en actualizarse justo después de que el usuario lo concede.
-      const nativePermission = await Audio.requestPermissionsAsync();
-      if (nativePermission.status !== 'granted') {
-        Alert.alert('Permiso denegado', 'Activa el permiso de micrófono de ClassNote desde los ajustes del teléfono.');
-        return;
-      }
-
-      if (permissionResponse?.status !== 'granted') {
-        const response = await requestPermission();
-        if (response.status !== 'granted') {
-          Alert.alert('Permiso Denegado', 'Se requiere acceso al micrófono para grabar tus clases.');
-          return;
-        }
-      }
-
-      // Configurar modo de audio para grabación
-      await Audio.setAudioModeAsync({
-        allowsRecordingIOS: true,
-        playsInSilentModeIOS: true,
-      });
-
-      // Crear e iniciar grabación con calidad optimizada para voz (16kHz/64kbps)
-      // Esto reduce el tamaño del archivo ~5x manteniendo calidad suficiente para transcripción
-      const recordingOptions = {
-        isMeteringEnabled: true,
-        android: {
-          extension: '.m4a',
-          outputFormat: 2, // MPEG_4
-          audioEncoder: 3, // AAC
-          sampleRate: 16000,
-          bitRate: 64000,
-          numberOfChannels: 1,
-        },
-        ios: {
-          extension: '.m4a',
-          audioQuality: 128, // LOW
-          sampleRate: 16000,
-          bitRate: 64000,
-          numberOfChannels: 1,
-          outputFormat: 'aac',
-        },
-        web: {
-          mimeType: 'audio/webm;codecs=opus',
-          bitsPerSecond: 64000,
-        },
-      };
-
-      const { recording: newRecording } = await Audio.Recording.createAsync(recordingOptions);
-
-      setRecording(newRecording);
-      setRecordStatus('recording');
-      setDurationMillis(0);
-      setAudioUri(null);
-      startTimer();
-    } catch (err) {
-      console.error('Error al iniciar la grabación:', err);
-      Alert.alert('Error', 'No se pudo iniciar la grabación del micrófono.');
-    }
-  };
-
-  // Pausar la grabación actual
-  const pauseRecording = async () => {
-    if (!recording) return;
-    try {
-      await recording.pauseAsync();
-      setRecordStatus('paused');
-      stopTimer();
-    } catch (err) {
-      console.error('Error al pausar la grabación:', err);
-    }
-  };
-
-  // Reanudar la grabación pausada
-  const resumeRecording = async () => {
-    if (!recording) return;
-    try {
-      await recording.startAsync();
-      setRecordStatus('recording');
-      startTimer();
-    } catch (err) {
-      console.error('Error al reanudar la grabación:', err);
-    }
-  };
-
-  // Detener la grabación definitiva
-  const stopRecording = async () => {
-    if (!recording) return;
-    try {
-      setRecordStatus('stopped');
-      stopTimer();
-
-      await recording.stopAndUnloadAsync();
-      const uri = recording.getURI();
-      setAudioUri(uri);
-      
-      // Resetear configuraciones de audio a reproducción estándar
-      await Audio.setAudioModeAsync({
-        allowsRecordingIOS: false,
-        playsInSilentModeIOS: false,
-      });
-      
-      setRecording(null);
-    } catch (err) {
-      console.error('Error al detener la grabación:', err);
-      Alert.alert('Error', 'Ocurrió un error al intentar detener la grabación.');
-    }
-  };
-
-  // Enviar archivo de audio al backend local mediante FormData
-  const handleUpload = async () => {
-    if (!audioUri) {
-      Alert.alert('Falta Archivo', 'No hay ningún audio grabado.');
+        const status = await audioSound.getStatusAsync();
+        if (status.isLoaded && status.isPlaying) await audioSound.pauseAsync();
+        else await audioSound.playAsync();
+      } catch {}
       return;
     }
-
-    if (!classTitle.trim()) {
-      Alert.alert('Falta Información', 'Por favor, asigna un título o materia a tu grabación.');
-      return;
-    }
-
-    setIsUploading(true);
+    if (audioSound) { await audioSound.unloadAsync().catch(() => {}); setAudioSound(null); }
+    setAudioLoadingId(classId);
     try {
-      let uploadedClassId: string | null = null;
-
-      if (Platform.OS === 'web') {
-        const recordedAudio = await fetch(audioUri);
-        const audioBlob = await recordedAudio.blob();
-        const formData = new FormData();
-        formData.append('audio', audioBlob, `recording.${audioBlob.type.includes('webm') ? 'webm' : 'm4a'}`);
-        formData.append('title', classTitle);
-
-        const response = await api.post('/classes/upload', formData, {
-          headers: {
-            'Content-Type': 'multipart/form-data',
-          },
-        });
-        uploadedClassId = response.data.class?.id;
-      } else {
-        const result = await classService.uploadAudio(audioUri, classTitle);
-        uploadedClassId = result.class?.id;
-      }
-      
-      Alert.alert(
-        '¡Éxito!',
-        userRole === 'company'
-          ? 'El archivo de audio se ha subido correctamente. La IA está generando la minuta y acuerdos de tu reunión.'
-          : 'El archivo de audio se ha subido correctamente. La Inteligencia Artificial está generando tu resumen.',
-        [
-          {
-            text: 'Aceptar',
-            onPress: () => {
-              setClassTitle('');
-              setAudioUri(null);
-              setRecordStatus('idle');
-              setDurationMillis(0);
-              fetchRecentClasses();
-              
-              // Iniciar polling para notificar cuando termine el procesamiento
-              if (uploadedClassId) {
-                setProcessingClassId(uploadedClassId);
-              }
-            },
-          },
-        ]
-      );
-    } catch (error: any) {
-      console.error('Error al subir el audio:', error);
-      Alert.alert('Error de Subida', 'No pudimos conectar con tu servidor local en este momento.');
-    } finally {
-      setIsUploading(false);
-    }
+      const uri = getAudioUrl(audioUrl);
+      const { sound } = await Audio.Sound.createAsync({ uri }, { shouldPlay: true }, (status: any) => {
+        if (status.isLoaded) {
+          setAudioPosition(status.positionMillis || 0);
+          setAudioDuration(status.durationMillis || 0);
+          if (status.didJustFinish) { setAudioPlayingId(null); setAudioPosition(0); }
+        }
+      });
+      setAudioSound(sound);
+      setAudioPlayingId(classId);
+    } catch {}
+    finally { setAudioLoadingId(null); }
   };
 
-  const handleDiscard = () => {
-    Alert.alert(
-      'Descartar grabación',
-      '¿Estás seguro de que deseas eliminar esta grabación? Esta acción no se puede deshacer.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Sí, eliminar',
-          style: 'destructive',
-          onPress: () => {
-            setAudioUri(null);
-            setRecordStatus('idle');
-            setDurationMillis(0);
-            setClassTitle('');
-          },
-        },
-      ]
-    );
+  const circleBorderColor = STATE_COLORS[deviceState];
+
+  const getPipelineStepIndex = (): number => {
+    if (deviceState === 'recording') return 0;
+    if (deviceState === 'uploading') return 1;
+    if (deviceState === 'processing') return 2;
+    if (deviceState === 'finished') return 4;
+    return -1;
   };
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        style={styles.container}
-      >
-        <View style={styles.responsiveContainer}>
-          <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
-            <View style={styles.header}>
-          <Text style={[styles.headerTitle, { color: colors.text }]}>
-            {userRole === 'company' ? 'Grabadora Corporativa' : 'Grabadora'}
-          </Text>
-          <Text style={[styles.headerSubtitle, { color: colors.textMuted }]}>
-            {userRole === 'company'
-              ? 'Registra tu reunión para generar minutas y acuerdos con IA'
-              : 'Registra tu clase para generar un resumen con IA'}
-          </Text>
-        </View>
+      <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
 
-        {/* ESP32 Connection Panel */}
-        <View style={styles.espConnectionContainer}>
-          <Card variant="flat" style={[styles.espCard, { borderColor: isEsp32Connected ? colors.accent : colors.borderCard }]}>
-            <View style={styles.espRow}>
-              <View style={styles.espInfoCol}>
-                <View style={styles.espStatusRow}>
-                  <View style={[styles.statusIndicatorDot, { backgroundColor: isEsp32Connected ? '#1DB954' : '#FF3333' }]} />
-                  <Text style={[styles.espStatusText, { color: colors.text }]}>
-                    {isEsp32Connected ? 'ESP32 Activo' : 'ESP32 Inactivo'}
-                  </Text>
-                </View>
-                <Text style={[styles.espDetails, { color: colors.textMuted }]}>
-                  {isConnecting 
-                    ? 'Buscando dispositivo ESP32...'
-                    : isEsp32Connected
-                    ? 'ClassNote Box · Conectado por Wi-Fi'
-                    : 'Dispositivo no detectado.'}
-                </Text>
-              </View>
-
-              <TouchableOpacity 
-                style={[styles.espActionBtn, { backgroundColor: colors.card, borderColor: colors.border }]} 
-                onPress={handleEsp32Action}
-                activeOpacity={0.7}
-              >
-                {isConnecting ? (
-                  <ActivityIndicator size="small" color={colors.accent} />
-                ) : (
-                  <>
-                    <Ionicons 
-                      name={isEsp32Connected ? "hardware-chip" : "hardware-chip-outline"} 
-                      size={14} 
-                      color={isEsp32Connected ? colors.accent : colors.textMuted} 
-                      style={{ marginRight: 6 }}
-                    />
-                    <Text style={[styles.espActionBtnText, { color: colors.text }]}>
-                      {isEsp32Connected ? 'Ver dispositivo' : 'Vincular ESP32'}
-                    </Text>
-                  </>
-                )}
-              </TouchableOpacity>
+        {/* ═══ HEADER ═══ */}
+        <View style={styles.headerBlock}>
+          <View style={styles.headerTitleRow}>
+            <View style={[styles.headerIconWrap, { backgroundColor: circleBorderColor + '20' }]}>
+              <Ionicons name="radio" size={16} color={circleBorderColor} />
             </View>
-          </Card>
-        </View>
-
-        <View style={styles.mainContent}>
-          {/* Audio recording circular display */}
-          <View style={styles.recorderCircleContainer}>
-            <View
-              style={[
-                styles.pulseCircle,
-                { backgroundColor: colors.surface, borderColor: colors.borderCard },
-                recordStatus === 'recording' && { borderColor: isEsp32Connected ? '#1DB954' : colors.accent, backgroundColor: isDark ? '#1C2E21' : '#EAF7EE' },
-                recordStatus === 'paused' && { borderColor: '#FFA000', backgroundColor: isDark ? '#282318' : '#FFF9E6' },
-              ]}
-            >
-              <Text style={[styles.timerText, { color: colors.text }]}>{formatTime(durationMillis)}</Text>
-              <Text style={[styles.statusLabel, { color: colors.textMuted }]}>
-                {recordStatus === 'recording'
-                  ? (isEsp32Connected 
-                      ? 'ESP32 transmitiendo audio...' 
-                      : (userRole === 'company' ? 'Grabando reunión...' : 'Grabando clase...'))
-                  : recordStatus === 'paused'
-                  ? 'Grabación pausada'
-                  : recordStatus === 'stopped'
-                  ? 'Grabación completada'
-                  : (isEsp32Connected
-                      ? 'Listo (Entrada: ESP32)'
-                      : (userRole === 'company' ? 'Listo para grabar reunión' : 'Listo para grabar'))}
-              </Text>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.headerDeviceName, { color: colors.text }]}>ClassNote Box</Text>
+              <Text style={[styles.headerSubtitle, { color: colors.textMuted }]}>Monitor del dispositivo</Text>
             </View>
+            <TouchableOpacity onPress={pollDevice} activeOpacity={0.7} style={styles.headerRefresh}>
+              <Ionicons name="refresh-outline" size={18} color={colors.textMuted} />
+            </TouchableOpacity>
           </View>
 
-          {/* Core recording control panel */}
-          {recordStatus !== 'stopped' && (
-            <View style={styles.controlsRow}>
-              {/* Button pause/resume */}
-              {recordStatus === 'recording' && (
-                <TouchableOpacity
-                  style={[styles.secondaryControlBtn, { backgroundColor: colors.surface }]}
-                  onPress={pauseRecording}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="pause" size={24} color={colors.text} />
-                </TouchableOpacity>
-              )}
-
-              {recordStatus === 'paused' && (
-                <TouchableOpacity
-                  style={[styles.secondaryControlBtn, { backgroundColor: colors.surface }]}
-                  onPress={resumeRecording}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="play" size={24} color={colors.accent} />
-                </TouchableOpacity>
-              )}
-
-              {/* Main Record Switch Button */}
-              {recordStatus === 'idle' ? (
-                <TouchableOpacity
-                  style={[styles.mainRecordBtn, { backgroundColor: isDark ? '#FFFFFF' : '#121212' }]}
-                  onPress={startRecording}
-                  activeOpacity={0.8}
-                >
-                  <View style={styles.innerRecordBtnRed} />
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  style={[styles.mainRecordBtn, { backgroundColor: colors.accent }]}
-                  onPress={stopRecording}
-                  activeOpacity={0.8}
-                >
-                  <View style={[styles.innerRecordBtnStop, { backgroundColor: colors.background }]} />
-                </TouchableOpacity>
-              )}
-
-              {/* Empty spacing for visual alignment */}
-              {(recordStatus === 'recording' || recordStatus === 'paused') && (
-                <View style={styles.placeholderControl} />
-              )}
-            </View>
-          )}
-
-          {/* Form details once recorded */}
-          {recordStatus === 'stopped' && audioUri && (
-            <Card variant="flat" style={styles.uploadCard}>
-              <Text style={[styles.cardTitle, { color: colors.text }]}>
-                {userRole === 'company' ? 'Detalles de la Reunión' : 'Detalles de la Clase'}
-              </Text>
-              
-              <TextInput
-                placeholder={userRole === 'company' ? 'Proyecto o departamento (ej: Marketing)' : 'Escribe el nombre de la materia (ej: Algoritmos)'}
-                placeholderTextColor={colors.textMuted}
-                style={[styles.titleInput, { backgroundColor: colors.surface, color: colors.text, borderColor: colors.borderCard }]}
-                value={classTitle}
-                onChangeText={setClassTitle}
-                keyboardAppearance={isDark ? 'dark' : 'light'}
-              />
-
-              {isUploading ? (
-                <View style={styles.uploadProgress}>
-                  <ActivityIndicator size="large" color={colors.accent} style={{ marginBottom: 12 }} />
-                  <Text style={[styles.uploadProgressText, { color: colors.text }]}>Subiendo audio al backend...</Text>
-                  <Text style={[styles.uploadProgressDetail, { color: colors.textMuted }]}>La IA está esperando procesar tu audio.</Text>
-                </View>
-              ) : (
-                <View style={styles.uploadActionRow}>
-                  <TouchableOpacity
-                    style={[styles.discardBtn, { borderColor: 'rgba(255, 51, 51, 0.3)' }]}
-                    onPress={handleDiscard}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons name="trash-outline" size={20} color="#FF3333" />
-                    <Text style={styles.discardText}>Descartar</Text>
-                  </TouchableOpacity>
-
-                  <CustomButton
-                    title="Subir y Analizar"
-                    onPress={handleUpload}
-                    variant="primary"
-                    style={styles.uploadSubmitBtn}
-                  />
-                </View>
-              )}
-            </Card>
-          )}
-
-          {/* IA Demo Preview Card */}
-          {recordStatus === 'idle' && (
-            <Card variant="flat" style={styles.demoCard}>
-              <View style={styles.demoHeaderRow}>
-                <Ionicons name="sparkles" size={16} color={colors.accent} style={{ marginRight: 6 }} />
-                <Text style={[styles.demoCardTitle, { color: colors.text }]}>
-                  Demostración de Procesamiento de IA
+          {/* Device Info Card */}
+          <View style={[styles.deviceCard, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+            <View style={styles.deviceCardTop}>
+              <Animated.View style={[styles.deviceDot, { backgroundColor: circleBorderColor, transform: [{ scale: statusDotScale }] }]} />
+              <View style={styles.deviceCardInfo}>
+                <Text style={[styles.deviceCardName, { color: colors.text }]}>
+                  {boxDevice ? 'ClassNote Box conectado' : 'Dispositivo desconectado'}
+                </Text>
+                <Text style={[styles.deviceCardStatus, { color: circleBorderColor }]}>
+                  {STATE_LABELS[deviceState]}
                 </Text>
               </View>
-              <Text style={[styles.demoCardDescription, { color: colors.textMuted }]}>
-                {userRole === 'company'
-                  ? 'Observa un ejemplo detallado de cómo la IA de ClassNote analiza la grabación del ESP32, generando la minuta, la transcripción con marcas de tiempo, compromisos y acuerdos clave.'
-                  : 'Observa un ejemplo de cómo la IA analiza la grabación del ESP32, estructurando el resumen inteligente, la transcripción completa, y tus tareas sugeridas.'}
-              </Text>
-              <TouchableOpacity
-                style={[styles.demoActionBtn, { backgroundColor: colors.accent }]}
-                onPress={() => {
-                  (navigation as any).navigate('ClassDetail', { 
-                    classId: 'demo', 
-                    title: userRole === 'company' ? 'Demo: Reunión Técnica ESP32' : 'Demo: Clase de Inteligencia Artificial' 
-                  });
-                }}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="eye-outline" size={16} color="#121212" style={{ marginRight: 6 }} />
-                <Text style={styles.demoActionBtnText}>
-                  Ver Ejemplo de Transcripción y Resumen
-                </Text>
-              </TouchableOpacity>
-            </Card>
-          )}
+            </View>
 
-          {/* Grabaciones y Transcripciones Recientes (Requerido por el Usuario) */}
-          {recordStatus === 'idle' && (
-            <Card variant="flat" style={[styles.recentCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-              <View style={styles.recentHeaderRow}>
-                <View style={styles.recentTitleLeft}>
-                  <Ionicons name="list" size={18} color={colors.accent} style={{ marginRight: 6 }} />
-                  <Text style={[styles.recentCardTitle, { color: colors.text }]}>
-                    Grabaciones Recientes y Transcripciones
-                  </Text>
+            {boxDevice && (
+              <View style={[styles.deviceCardDetails, { borderTopColor: colors.border }]}>
+                <View style={styles.deviceDetailRow}>
+                  <Text style={[styles.deviceDetailLabel, { color: colors.textMuted }]}>Conexión</Text>
+                  <View style={styles.deviceDetailValueRow}>
+                    <Ionicons name="wifi" size={10} color={colors.accent} />
+                    <Text style={[styles.deviceDetailValue, { color: colors.text }]}>WiFi</Text>
+                  </View>
                 </View>
-                <TouchableOpacity onPress={fetchRecentClasses} style={styles.refreshBtn} activeOpacity={0.7}>
-                  <Ionicons name="refresh" size={18} color={colors.accent} />
-                </TouchableOpacity>
-              </View>
-
-              {recentClasses.length === 0 ? (
-                <Text style={[styles.emptyRecentText, { color: colors.textMuted }]}>
-                  No hay grabaciones registradas en el servidor.
-                </Text>
-              ) : (
-                recentClasses.map((item) => {
-                  const isExpanded = expandedClassId === item.id;
-                  const detail = classDetails[item.id];
-                  const isLoading = loadingTranscriptId === item.id;
-
-                  return (
-                    <View key={item.id} style={[styles.classItemRow, { borderBottomColor: colors.border }]}>
-                      <View style={styles.classItemHeader}>
-                        <View style={styles.classItemMeta}>
-                          <Text style={[styles.classItemTitleText, { color: colors.text }]}>{item.title}</Text>
-                          <Text style={[styles.classItemSubText, { color: colors.textMuted }]}>
-                            {item.date} · {item.duration}
-                          </Text>
-                        </View>
-                        
-                        {/* Status Badge */}
-                        <View style={[
-                          styles.statusBadge,
-                          item.status === 'Listo' ? { backgroundColor: colors.successBg } :
-                          item.status === 'Procesando' ? { backgroundColor: colors.processingBg } :
-                          { backgroundColor: colors.pendingBg }
-                        ]}>
-                          <Text style={[
-                            styles.statusBadgeText,
-                            item.status === 'Listo' ? { color: colors.accent } :
-                            item.status === 'Procesando' ? { color: colors.processingText } :
-                            { color: colors.pendingText }
-                          ]}>
-                            {item.status}
-                          </Text>
-                        </View>
-                        <TouchableOpacity
-                          onPress={() => handleDeleteClass(item.id, item.title)}
-                          style={[styles.deleteClassButton, { backgroundColor: colors.errorBg }]}
-                          accessibilityLabel={`Eliminar ${item.title}`}
-                        >
-                          <Ionicons name="trash-outline" size={16} color={colors.error} />
-                        </TouchableOpacity>
-                      </View>
-
-                      {item.status === 'Listo' && (
-                        <View style={styles.actionRow}>
-                          <TouchableOpacity
-                            style={[styles.actionLink, { backgroundColor: colors.surface }]}
-                            onPress={() => toggleTranscript(item.id)}
-                            activeOpacity={0.7}
-                          >
-                            <Ionicons 
-                              name={isExpanded ? "chevron-up" : "chevron-down"} 
-                              size={14} 
-                              color={colors.accent} 
-                              style={{ marginRight: 6 }} 
-                            />
-                            <Text style={[styles.actionLinkText, { color: colors.accent }]}>
-                              {isExpanded ? 'Ocultar Transcripción' : 'Ver Transcripción'}
-                            </Text>
-                          </TouchableOpacity>
-                          
-                          {isLoading && (
-                            <ActivityIndicator size="small" color={colors.accent} style={{ marginLeft: 12 }} />
-                          )}
-                        </View>
-                      )}
-
-                      {isExpanded && detail && (
-                        <View style={[styles.transcriptContainer, { backgroundColor: colors.surface }]}>
-                          <Text style={[styles.transcriptSectionTitle, { color: colors.text }]}>Transcripción:</Text>
-                          <Text style={[styles.transcriptBodyText, { color: colors.text }]}>
-                            {detail.transcript || 'No hay transcripción disponible.'}
-                          </Text>
-                          
-                          {detail.summary && (
-                            <>
-                              <Text style={[styles.transcriptSectionTitle, { color: colors.text, marginTop: 12 }]}>Resumen IA:</Text>
-                              <Text style={[styles.transcriptBodyText, { color: colors.textMuted }]}>
-                                {detail.summary}
-                              </Text>
-                            </>
-                          )}
-                        </View>
-                      )}
-                    </View>
-                  );
-                })
-              )}
-            </Card>
-          )}
-        </View>
-        </ScrollView>
-        </View>
-      </KeyboardAvoidingView>
-
-      {/* MODAL DE GRABACIÓN */}
-      <Modal
-        visible={recordStatus === 'recording' || recordStatus === 'paused'}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-      >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContainer, { backgroundColor: isDark ? '#1A1A2E' : '#FFFFFF' }]}>
-            {/* Header */}
-            <View style={styles.modalHeader}>
-              <View style={[styles.modalStatusDot, { backgroundColor: recordStatus === 'recording' ? '#FF3333' : '#FFA000' }]} />
-              <Text style={[styles.modalStatusText, { color: recordStatus === 'recording' ? '#FF3333' : '#FFA000' }]}>
-                {recordStatus === 'recording' ? 'GRABANDO' : 'PAUSADO'}
-              </Text>
-            </View>
-
-            {/* Timer grande */}
-            <Text style={[styles.modalTimer, { color: colors.text }]}>{formatTime(durationMillis)}</Text>
-
-            {/* Info del dispositivo */}
-            <View style={[styles.modalDeviceInfo, { backgroundColor: colors.surface }]}>
-              <Ionicons 
-                name={isEsp32Connected ? "hardware-chip" : "phone-portrait"} 
-                size={16} 
-                color={isEsp32Connected ? '#1DB954' : colors.textMuted} 
-              />
-              <Text style={[styles.modalDeviceText, { color: colors.textMuted }]}>
-                {isEsp32Connected ? 'ESP32 · grabando por Wi-Fi' : 'Micrófono del teléfono'}
-              </Text>
-            </View>
-
-            {/* Indicador de pulso */}
-            {recordStatus === 'recording' && (
-              <View style={styles.pulseContainer}>
-                <View style={[styles.pulseRing, styles.pulseRing1]} />
-                <View style={[styles.pulseRing, styles.pulseRing2]} />
-                <View style={[styles.pulseRing, styles.pulseRing3]} />
-                <View style={[styles.pulseDot, { backgroundColor: '#FF3333' }]} />
+                {(boxDevice as any).firmware && (
+                  <View style={styles.deviceDetailRow}>
+                    <Text style={[styles.deviceDetailLabel, { color: colors.textMuted }]}>Firmware</Text>
+                    <Text style={[styles.deviceDetailValue, { color: colors.text }]}>{(boxDevice as any).firmware}</Text>
+                  </View>
+                )}
+                <View style={styles.deviceDetailRow}>
+                  <Text style={[styles.deviceDetailLabel, { color: colors.textMuted }]}>Última comunicación</Text>
+                  <Text style={[styles.deviceDetailValue, { color: colors.accent }]}>{lastHeartbeatAgo}</Text>
+                </View>
               </View>
             )}
 
-            {/* Controles */}
-            <View style={styles.modalControls}>
-              {recordStatus === 'recording' ? (
-                <TouchableOpacity
-                  style={[styles.modalPauseBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
-                  onPress={pauseRecording}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="pause" size={24} color={colors.text} />
-                  <Text style={[styles.modalControlLabel, { color: colors.text }]}>Pausar</Text>
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  style={[styles.modalPauseBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
-                  onPress={resumeRecording}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="play" size={24} color={colors.accent} />
-                  <Text style={[styles.modalControlLabel, { color: colors.text }]}>Reanudar</Text>
-                </TouchableOpacity>
-              )}
-
-              <TouchableOpacity
-                style={styles.modalStopBtn}
-                onPress={stopRecording}
-                activeOpacity={0.8}
-              >
-                <View style={styles.modalStopIcon} />
-                <Text style={styles.modalStopLabel}>Detener</Text>
-              </TouchableOpacity>
-            </View>
-
-            {/* Consejo */}
-            <Text style={[styles.modalHint, { color: colors.textMuted }]}>
-              {isEsp32Connected 
-                ? 'El ESP32 está grabando el audio directamente'
-                : 'Mantén el teléfono cerca del origen del audio'}
-            </Text>
+            <TouchableOpacity
+              style={[styles.deviceCardAction, { borderTopColor: colors.border }]}
+              onPress={() => (navigation as any).navigate('Profile')}
+              activeOpacity={0.7}
+            >
+              <Ionicons name={boxDevice ? 'settings-outline' : 'link-outline'} size={14} color={colors.accent} />
+              <Text style={[styles.deviceCardActionText, { color: colors.accent }]}>
+                {boxDevice ? 'Configurar' : 'Vincular dispositivo'}
+              </Text>
+              <Ionicons name="chevron-forward" size={14} color={colors.accent} />
+            </TouchableOpacity>
           </View>
         </View>
-      </Modal>
+
+        {/* ═══ CENTRAL STATUS CIRCLE ═══ */}
+        <View style={styles.circleBlock}>
+          <View style={styles.circleOuterWrap}>
+            <Animated.View style={[styles.circlePulse, { borderColor: circleBorderColor + '20', transform: [{ scale: pulseAnim }] }]} />
+            <Animated.View style={[styles.circleGlow, { backgroundColor: circleBorderColor + '08', transform: [{ scale: pulseAnim }] }]} />
+            <View style={[styles.circleMain, { backgroundColor: colors.surface, borderColor: circleBorderColor, shadowColor: circleBorderColor }]}>
+
+              {deviceState === 'disconnected' && (
+                <View style={styles.circleContent}>
+                  <View style={styles.circleIconWrapDisconnected}>
+                    <Ionicons name="cloud-offline-outline" size={44} color={colors.textMuted} />
+                  </View>
+                  <Text style={[styles.circleStatus, { color: colors.textMuted, marginTop: 14 }]}>Sin dispositivo</Text>
+                  <Text style={[styles.circleSubStatus, { color: colors.textMuted + '99' }]}>Enciende tu Box</Text>
+                </View>
+              )}
+
+              {deviceState === 'ready' && (
+                <View style={styles.circleContent}>
+                  <View style={[styles.circleIconWrapReady, { backgroundColor: '#1DB95418' }]}>
+                    <Ionicons name="mic-outline" size={52} color="#1DB954" />
+                  </View>
+                  <Text style={[styles.circleStatus, { color: '#1DB954', marginTop: 14 }]}>ClassNote Box listo</Text>
+                  <Text style={[styles.circleSubStatus, { color: '#1DB95499' }]}>Presiona el botón para grabar</Text>
+                </View>
+              )}
+
+              {deviceState === 'recording' && (
+                <View style={styles.circleContent}>
+                  <View style={styles.waveContainer}>
+                    {waveAnims.map((anim, i) => (
+                      <Animated.View key={i} style={[styles.waveBar, { backgroundColor: '#FF3333', height: anim.interpolate({ inputRange: [0, 1], outputRange: [6, 52] }) }]} />
+                    ))}
+                  </View>
+                  <Text style={[styles.circleTimer, { color: '#FF3333' }]}>{formatTime(recordingDuration)}</Text>
+                  <View style={styles.recordingLabelRow}>
+                    <Text style={[styles.circleStatus, { color: '#FF3333' }]}>Grabando</Text>
+                    <Animated.View style={[styles.recordingDot, { backgroundColor: '#FF3333', opacity: statusDotScale }]} />
+                  </View>
+                </View>
+              )}
+
+              {deviceState === 'uploading' && (
+                <View style={styles.circleContent}>
+                  <View style={styles.waveContainer}>
+                    {waveAnims.map((anim, i) => (
+                      <Animated.View key={i} style={[styles.waveBar, { backgroundColor: '#FFA000', height: anim.interpolate({ inputRange: [0, 1], outputRange: [6, 52] }) }]} />
+                    ))}
+                  </View>
+                  <View style={styles.uploadIconOverlay}>
+                    <Ionicons name="cloud-upload-outline" size={18} color="#FFA000" />
+                  </View>
+                  <Text style={[styles.circleStatus, { color: '#FFA000', marginTop: 8 }]}>Subiendo audio...</Text>
+                </View>
+              )}
+
+              {deviceState === 'processing' && (
+                <View style={styles.circleContent}>
+                  <View style={styles.waveContainer}>
+                    {waveAnims.map((anim, i) => (
+                      <Animated.View key={i} style={[styles.waveBar, { backgroundColor: '#3D5AFE', height: anim.interpolate({ inputRange: [0, 1], outputRange: [6, 52] }) }]} />
+                    ))}
+                  </View>
+                  <View style={styles.uploadIconOverlay}>
+                    <ActivityIndicator size={16} color="#3D5AFE" />
+                  </View>
+                  <Text style={[styles.circleStatus, { color: '#3D5AFE', marginTop: 8 }]}>Analizando...</Text>
+                </View>
+              )}
+
+              {deviceState === 'finished' && (
+                <View style={styles.circleContent}>
+                  <Animated.View style={[styles.finishedCheckCircle, { backgroundColor: '#1DB95420', transform: [{ scale: finishedCheckScale }] }]}>
+                    <Ionicons name="checkmark" size={56} color="#1DB954" />
+                  </Animated.View>
+                  <Text style={[styles.circleStatus, { color: '#1DB954', marginTop: 10 }]}>¡Completado!</Text>
+                </View>
+              )}
+            </View>
+          </View>
+        </View>
+
+        {/* ═══ PIPELINE VISUALIZATION ═══ */}
+        {(deviceState === 'recording' || deviceState === 'uploading' || deviceState === 'processing' || deviceState === 'finished') && (
+          <View style={[styles.pipelineContainer, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+            <Text style={[styles.pipelineTitle, { color: colors.text }]}>Progreso</Text>
+            <View style={styles.pipelineRow}>
+              {PIPELINE_STEPS.map((step, i) => {
+                const activeIndex = getPipelineStepIndex();
+                const isCompleted = i < activeIndex || (deviceState === 'finished' && i <= 4);
+                const isActive = i === activeIndex && deviceState !== 'finished';
+                const stepColor = isCompleted ? '#1DB954' : isActive ? circleBorderColor : colors.textMuted + '60';
+                const textColor = isCompleted ? '#1DB954' : isActive ? circleBorderColor : colors.textMuted;
+                return (
+                  <React.Fragment key={i}>
+                    <Animated.View style={[styles.pipelineStep, { opacity: completionAnims[i] }]}>
+                      <View style={[styles.pipelineCircle, { borderColor: stepColor, backgroundColor: isCompleted ? '#1DB95420' : isActive ? stepColor + '15' : colors.surface }]}>
+                        {isCompleted ? (
+                          <Ionicons name="checkmark" size={14} color="#1DB954" />
+                        ) : (
+                          <Text style={[styles.pipelineStepNumber, { color: textColor }]}>{i + 1}</Text>
+                        )}
+                      </View>
+                      <Text style={[styles.pipelineStepLabel, { color: textColor }]} numberOfLines={1}>{step}</Text>
+                    </Animated.View>
+                    {i < PIPELINE_STEPS.length - 1 && (
+                      <View style={[styles.pipelineConnector, { backgroundColor: isCompleted ? '#1DB95440' : colors.textMuted + '20' }]} />
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </View>
+          </View>
+        )}
+
+        {/* ═══ STATUS INFO ═══ */}
+        {deviceState === 'recording' && (
+          <View style={[styles.infoBanner, { backgroundColor: '#FF333315', borderColor: '#FF333330' }]}>
+            <Ionicons name="radio" size={16} color="#FF3333" />
+            <Text style={[styles.infoBannerText, { color: '#FF3333' }]}>
+              El dispositivo está grabando. Presiona el botón en el ESP32 para detener.
+            </Text>
+          </View>
+        )}
+
+        {deviceState === 'uploading' && (
+          <View style={[styles.infoBanner, { backgroundColor: '#FFA00015', borderColor: '#FFA00030' }]}>
+            <Ionicons name="cloud-upload-outline" size={16} color="#FFA000" />
+            <Text style={[styles.infoBannerText, { color: '#FFA000' }]}>Subiendo audio al servidor...</Text>
+          </View>
+        )}
+
+        {deviceState === 'processing' && (
+          <View style={[styles.infoBanner, { backgroundColor: '#3D5AFE15', borderColor: '#3D5AFE30' }]}>
+            <Ionicons name="sparkles-outline" size={16} color="#3D5AFE" />
+            <Text style={[styles.infoBannerText, { color: '#3D5AFE' }]}>IA procesando la grabación. Esto toma unos segundos.</Text>
+          </View>
+        )}
+
+        {deviceState === 'finished' && lastCreatedClassId && (
+          <TouchableOpacity
+            style={[styles.infoBanner, { backgroundColor: '#1DB95415', borderColor: '#1DB95430' }]}
+            onPress={() => (navigation as any).navigate('ClassDetail', { classId: lastCreatedClassId, title: 'Grabación completada' })}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="checkmark-circle" size={16} color="#1DB954" />
+            <Text style={[styles.infoBannerText, { color: '#1DB954', flex: 1 }]}>Clase procesada correctamente</Text>
+            <Ionicons name="chevron-forward" size={14} color="#1DB954" />
+          </TouchableOpacity>
+        )}
+
+        {deviceState === 'disconnected' && (
+          <View style={[styles.infoBanner, { backgroundColor: colors.pendingBg, borderColor: colors.pendingText + '30' }]}>
+            <Ionicons name="information-circle-outline" size={16} color={colors.pendingText} />
+            <Text style={[styles.infoBannerText, { color: colors.pendingText }]}>
+              Enciende tu ClassNote Box y presiona el botón para grabar una clase.
+            </Text>
+          </View>
+        )}
+
+        {/* ═══ COMPLETION ANIMATION ═══ */}
+        {deviceState === 'finished' && (
+          <View style={[styles.completionBlock, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+            {['Audio recibido', 'Transcripción completada', 'Resumen generado', 'Tareas detectadas', 'Clase lista'].map((label, i) => {
+              const isReached = completionStep >= i;
+              return (
+                <Animated.View key={i} style={[styles.completionRow, { opacity: completionAnims[i] }]}>
+                  <View style={[styles.completionIconWrap, { backgroundColor: isReached ? '#1DB95420' : colors.surface }]}>
+                    <Ionicons
+                      name={isReached ? 'checkmark-circle' : ['mic-outline', 'document-text-outline', 'sparkles-outline', 'checkbox-outline', 'checkmark-done-outline'][i] as any}
+                      size={18}
+                      color={isReached ? '#1DB954' : colors.textMuted}
+                    />
+                  </View>
+                  <Text style={[styles.completionLabel, { color: isReached ? colors.text : colors.textMuted }]}>{label}</Text>
+                </Animated.View>
+              );
+            })}
+          </View>
+        )}
+
+        {/* ═══ DEMO ═══ */}
+        <View style={[styles.demoBlock, { borderColor: colors.accent + '25', borderStyle: 'dashed', backgroundColor: colors.card }]}>
+          <View style={styles.demoHeader}>
+            <Ionicons name="sparkles" size={14} color={colors.accent} />
+            <Text style={[styles.demoTitle, { color: colors.text }]}>Demostración IA</Text>
+          </View>
+          <Text style={[styles.demoDesc, { color: colors.textMuted }]}>
+            {userRole === 'company' ? 'Observa cómo la IA genera minutas y acuerdos.' : 'Observa cómo la IA genera resúmenes y tareas.'}
+          </Text>
+          <TouchableOpacity
+            style={[styles.demoBtn, { backgroundColor: colors.accent }]}
+            onPress={() => (navigation as any).navigate('ClassDetail', { classId: 'demo', title: userRole === 'company' ? 'Demo: Reunión' : 'Demo: Clase IA' })}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="eye-outline" size={14} color={colors.textAccent} />
+            <Text style={[styles.demoBtnText, { color: colors.textAccent }]}>Ver Ejemplo</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* ═══ RECENT RECORDINGS ═══ */}
+        <View style={[styles.recentBlock, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+          <View style={styles.recentHeader}>
+            <View style={styles.recentTitleRow}>
+              <Ionicons name="time-outline" size={16} color={colors.accent} />
+              <Text style={[styles.recentTitle, { color: colors.text }]}>Grabaciones Recientes</Text>
+            </View>
+            <TouchableOpacity onPress={fetchRecentClasses} activeOpacity={0.7}>
+              <Ionicons name="refresh-outline" size={16} color={colors.accent} />
+            </TouchableOpacity>
+          </View>
+
+          {initialLoading && recentClasses.length === 0 ? (
+            <View style={styles.skeletonContainer}>
+              {[1, 2, 3].map((i) => (
+                <View key={i} style={[styles.skeletonItem, { borderBottomColor: colors.border }]}>
+                  <View style={styles.skeletonMain}>
+                    <View style={[styles.skeletonBar, { backgroundColor: colors.textMuted + '15', width: '60%' }]} />
+                    <View style={[styles.skeletonBar, { backgroundColor: colors.textMuted + '10', width: '30%', marginTop: 6 }]} />
+                  </View>
+                  <View style={[styles.skeletonBadge, { backgroundColor: colors.textMuted + '10' }]} />
+                </View>
+              ))}
+            </View>
+          ) : recentClasses.length === 0 ? (
+            <View style={styles.recentEmpty}>
+              <Ionicons name="mic-off-outline" size={40} color={colors.textMuted + '50'} />
+              <Text style={[styles.recentEmptyText, { color: colors.textMuted }]}>No hay grabaciones todavía</Text>
+              <Text style={[styles.recentEmptySub, { color: colors.textMuted }]}>Presiona el botón en tu ClassNote Box para comenzar</Text>
+            </View>
+          ) : (
+            recentClasses.map((item) => {
+              const isExpanded = expandedClassId === item.id;
+              const detail = classDetails[item.id];
+              const isLoading = loadingTranscriptId === item.id;
+              const isPlaying = audioPlayingId === item.id;
+              const isLoadingAudio = audioLoadingId === item.id;
+              const statusColor = item.status === 'Listo' ? colors.accent : item.status === 'Procesando' ? '#3D5AFE' : '#FFA000';
+              const smartTitle = getSmartTitle(item);
+              const wordCount = detail?.transcript ? detail.transcript.split(/\s+/).filter(Boolean).length : null;
+
+              return (
+                <View key={item.id} style={[styles.recentItem, { borderBottomColor: colors.border }]}>
+                  <View style={styles.recentItemMain}>
+                    <View style={styles.recentItemLeft}>
+                      <Text style={[styles.recentItemTitle, { color: colors.text }]} numberOfLines={1}>{smartTitle}</Text>
+                      <Text style={[styles.recentItemMeta, { color: colors.textMuted }]}>
+                        {item.date} · {item.duration}
+                        {wordCount !== null && ` · ${wordCount} palabras`}
+                      </Text>
+                    </View>
+                    <View style={styles.recentItemRight}>
+                      <View style={[styles.recentBadge, { backgroundColor: statusColor + '18' }]}>
+                        <Text style={[styles.recentBadgeText, { color: statusColor }]}>{item.status}</Text>
+                      </View>
+                    </View>
+                  </View>
+
+                  <View style={styles.recentActions}>
+                    {item.audioUrl && (
+                      <TouchableOpacity
+                        style={[styles.recentActionBtn, { backgroundColor: isPlaying ? colors.accent + '20' : colors.surface, borderColor: colors.border }]}
+                        onPress={() => handlePlayAudio(item.id, item.audioUrl)}
+                        activeOpacity={0.7}
+                      >
+                        {isLoadingAudio ? (
+                          <ActivityIndicator size={10} color={colors.accent} />
+                        ) : (
+                          <Ionicons name={isPlaying ? 'pause' : 'play'} size={10} color={isPlaying ? colors.accent : colors.textMuted} />
+                        )}
+                        <Text style={[styles.recentActionText, { color: isPlaying ? colors.accent : colors.textMuted }]}>
+                          {isPlaying ? 'Pausar' : 'Escuchar'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                    {item.status === 'Listo' && (
+                      <TouchableOpacity
+                        style={[styles.recentActionBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                        onPress={() => toggleTranscript(item.id)}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons name={isExpanded ? 'chevron-up' : 'document-text-outline'} size={10} color={colors.accent} />
+                        <Text style={[styles.recentActionText, { color: colors.accent }]}>
+                          {isExpanded ? 'Ocultar' : 'Transcripción'}
+                        </Text>
+                        {isLoading && <ActivityIndicator size={8} color={colors.accent} style={{ marginLeft: 2 }} />}
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity
+                      style={[styles.recentActionBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                      onPress={() => (navigation as any).navigate('ClassDetail', { classId: item.id, title: item.title })}
+                      activeOpacity={0.7}
+                    >
+                      <Ionicons name="sparkles-outline" size={10} color={colors.accent} />
+                      <Text style={[styles.recentActionText, { color: colors.accent }]}>Resumen</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {isExpanded && detail && (
+                    <View style={[styles.expandedContent, { backgroundColor: colors.surface }]}>
+                      {detail.transcript && (
+                        <View style={styles.expandedSection}>
+                          <View style={styles.expandedSectionHeader}>
+                            <Ionicons name="document-text-outline" size={14} color={colors.accent} />
+                            <Text style={[styles.expandedSectionTitle, { color: colors.text }]}>Transcripción</Text>
+                          </View>
+                          <Text style={[styles.expandedSectionBody, { color: colors.textMuted }]} numberOfLines={8}>{detail.transcript}</Text>
+                        </View>
+                      )}
+                      {detail.summary && (
+                        <View style={styles.expandedSection}>
+                          <View style={styles.expandedSectionHeader}>
+                            <Ionicons name="sparkles-outline" size={14} color={colors.accent} />
+                            <Text style={[styles.expandedSectionTitle, { color: colors.text }]}>Resumen IA</Text>
+                          </View>
+                          <Text style={[styles.expandedSectionBody, { color: colors.textMuted }]} numberOfLines={6}>{detail.summary}</Text>
+                        </View>
+                      )}
+                    </View>
+                  )}
+                </View>
+              );
+            })
+          )}
+        </View>
+
+        <View style={{ height: 40 }} />
+      </ScrollView>
     </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-  },
-  responsiveContainer: {
-    flex: 1,
-    width: '100%',
-    maxWidth: 600,
-    alignSelf: 'center',
-  },
-  scrollContainer: {
-    flexGrow: 1,
-    paddingBottom: 24,
-  },
-  container: {
-    flex: 1,
-  },
-  header: {
-    padding: 20,
-    alignItems: 'center',
-  },
-  headerTitle: {
-    fontSize: 22,
-    fontWeight: 'bold',
-  },
-  headerSubtitle: {
-    fontSize: 13,
-    marginTop: 4,
-    textAlign: 'center',
-  },
-  mainContent: {
-    width: '100%',
-    alignItems: 'center',
-    paddingHorizontal: 24,
-    paddingVertical: 10,
-  },
-  recorderCircleContainer: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 40,
-  },
-  pulseCircle: {
-    width: 220,
-    height: 220,
-    borderRadius: 110,
-    borderWidth: 3,
-    justifyContent: 'center',
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.15,
-    shadowRadius: 10,
-    elevation: 8,
-  },
-  timerText: {
-    fontSize: 42,
-    fontWeight: 'bold',
-  },
-  statusLabel: {
-    fontSize: 14,
-    marginTop: 10,
-    fontWeight: '500',
-  },
-  controlsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: 100,
-    width: '100%',
-  },
-  mainRecordBtn: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginHorizontal: 24,
-  },
-  innerRecordBtnRed: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    backgroundColor: '#FF3333', // Red inner dot for record
-  },
-  innerRecordBtnStop: {
-    width: 26,
-    height: 26,
-    borderRadius: 4,
-  },
-  secondaryControlBtn: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  placeholderControl: {
-    width: 50,
-    height: 50,
-  },
-  uploadCard: {
-    width: '100%',
-    padding: 20,
-  },
-  cardTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    marginBottom: 12,
-  },
-  titleInput: {
-    borderRadius: 8,
-    borderWidth: 1,
-    height: 50,
-    paddingHorizontal: 16,
-    fontSize: 15,
-    marginBottom: 16,
-  },
-  uploadActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  discardBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 0.35,
-    height: 52,
-    borderWidth: 1,
-    borderRadius: 26,
-  },
-  discardText: {
-    color: '#FF3333',
-    fontWeight: 'bold',
-    marginLeft: 6,
-    fontSize: 14,
-  },
-  uploadSubmitBtn: {
-    flex: 0.6,
-    marginVertical: 0,
-  },
-  uploadProgress: {
-    alignItems: 'center',
-    paddingVertical: 12,
-  },
-  uploadProgressText: {
-    fontSize: 15,
-    fontWeight: 'bold',
-  },
-  uploadProgressDetail: {
-    fontSize: 12,
-    marginTop: 4,
-  },
-  espConnectionContainer: {
-    paddingHorizontal: 20,
-    marginTop: 0,
-    marginBottom: 10,
-    width: '100%',
-  },
-  espCard: {
-    padding: 12,
-    borderWidth: 1,
-    borderRadius: 8,
-  },
-  espRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  espInfoCol: {
-    flex: 0.7,
-  },
-  espStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 4,
-  },
-  statusIndicatorDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    marginRight: 6,
-  },
-  espStatusText: {
-    fontSize: 13,
-    fontWeight: 'bold',
-  },
-  espDetails: {
-    fontSize: 11,
-    lineHeight: 14,
-  },
-  espActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderRadius: 14,
-  },
-  espActionBtnText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  demoCard: {
-    width: '100%',
-    padding: 16,
-    marginTop: 20,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(29, 185, 84, 0.15)',
-    borderStyle: 'dashed',
-  },
-  demoHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  demoCardTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
-  },
-  demoCardDescription: {
-    fontSize: 12,
-    lineHeight: 16,
-    marginBottom: 12,
-  },
-  demoActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: 40,
-    borderRadius: 20,
-  },
-  demoActionBtnText: {
-    color: '#121212',
-    fontWeight: 'bold',
-    fontSize: 13,
-  },
-  recentCard: {
-    width: '100%',
-    padding: 16,
-    marginTop: 20,
-    borderRadius: 10,
-    borderWidth: 1,
-  },
-  recentHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
-    paddingBottom: 8,
-  },
-  recentTitleLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  recentCardTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
-  },
-  refreshBtn: {
-    padding: 4,
-  },
-  emptyRecentText: {
-    fontSize: 12,
-    textAlign: 'center',
-    marginVertical: 12,
-  },
-  classItemRow: {
-    borderBottomWidth: 1,
-    paddingVertical: 12,
-  },
-  classItemHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  classItemMeta: {
-    flex: 0.7,
-  },
-  classItemTitleText: {
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  classItemSubText: {
-    fontSize: 11,
-    marginTop: 2,
-  },
-  statusBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
-  },
-  statusBadgeText: {
-    fontSize: 10,
-    fontWeight: 'bold',
-  },
-  deleteClassButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginLeft: 8,
-  },
-  actionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  actionLink: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  actionLinkText: {
-    fontSize: 12,
-    fontWeight: 'bold',
-  },
-  transcriptContainer: {
-    marginTop: 10,
-    padding: 12,
-    borderRadius: 8,
-  },
-  transcriptSectionTitle: {
-    fontSize: 12,
-    fontWeight: 'bold',
-    marginBottom: 4,
-  },
-  transcriptBodyText: {
-    fontSize: 12,
-    lineHeight: 16,
-  },
+  safeArea: { flex: 1 },
+  scrollContainer: { paddingBottom: 40 },
 
-  // === MODAL DE GRABACIÓN ===
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.85)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  modalContainer: {
-    width: '85%',
-    maxWidth: 360,
-    borderRadius: 24,
-    padding: 32,
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 20 },
-    shadowOpacity: 0.4,
-    shadowRadius: 30,
-    elevation: 20,
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  modalStatusDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    marginRight: 8,
-  },
-  modalStatusText: {
-    fontSize: 14,
-    fontWeight: 'bold',
-    letterSpacing: 2,
-  },
-  modalTimer: {
-    fontSize: 56,
-    fontWeight: 'bold',
-    fontVariant: ['tabular-nums'],
-    marginBottom: 16,
-  },
-  modalDeviceInfo: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 20,
-    marginBottom: 24,
-    gap: 8,
-  },
-  modalDeviceText: {
-    fontSize: 12,
-    fontWeight: '500',
-  },
+  headerBlock: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 8 },
+  headerTitleRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
+  headerIconWrap: { width: 36, height: 36, borderRadius: 10, justifyContent: 'center', alignItems: 'center', marginRight: 12 },
+  headerDeviceName: { fontSize: 18, fontWeight: '700', letterSpacing: -0.3 },
+  headerSubtitle: { fontSize: 12, marginTop: 1 },
+  headerRefresh: { padding: 8 },
 
-  // Pulso animado
-  pulseContainer: {
-    width: 80,
-    height: 80,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 28,
-  },
-  pulseRing: {
-    position: 'absolute',
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    borderWidth: 2,
-    borderColor: '#FF3333',
-    opacity: 0,
-  },
-  pulseRing1: {
-    // Se anima con Animated.loop en una versión futura
-    opacity: 0.15,
-  },
-  pulseRing2: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    opacity: 0.3,
-  },
-  pulseRing3: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    opacity: 0.5,
-  },
-  pulseDot: {
-    width: 16,
-    height: 16,
-    borderRadius: 8,
-  },
+  deviceCard: { borderRadius: 16, borderWidth: 1, overflow: 'hidden' },
+  deviceCardTop: { flexDirection: 'row', alignItems: 'center', padding: 16 },
+  deviceDot: { width: 14, height: 14, borderRadius: 7, marginRight: 14 },
+  deviceCardInfo: { flex: 1 },
+  deviceCardName: { fontSize: 14, fontWeight: '600' },
+  deviceCardStatus: { fontSize: 12, fontWeight: '500', marginTop: 2 },
+  deviceCardDetails: { borderTopWidth: 0.5, paddingHorizontal: 16, paddingVertical: 10 },
+  deviceDetailRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 3 },
+  deviceDetailLabel: { fontSize: 11 },
+  deviceDetailValueRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  deviceDetailValue: { fontSize: 11, fontWeight: '600' },
+  deviceCardAction: { borderTopWidth: 0.5, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12 },
+  deviceCardActionText: { fontSize: 12, fontWeight: '600', flex: 1, marginLeft: 8 },
 
-  // Controles del modal
-  modalControls: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 16,
-    marginBottom: 20,
+  circleBlock: { alignItems: 'center', paddingVertical: 28 },
+  circleOuterWrap: { position: 'relative', alignItems: 'center', justifyContent: 'center' },
+  circlePulse: { position: 'absolute', width: 270, height: 270, borderRadius: 135, borderWidth: 2 },
+  circleGlow: { position: 'absolute', width: 290, height: 290, borderRadius: 145 },
+  circleMain: {
+    width: 248, height: 248, borderRadius: 124, borderWidth: 3,
+    justifyContent: 'center', alignItems: 'center',
+    shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.2, shadowRadius: 24, elevation: 12,
   },
-  modalPauseBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 18,
-    paddingVertical: 12,
-    borderRadius: 16,
-    borderWidth: 1,
-    gap: 8,
-  },
-  modalControlLabel: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  modalStopBtn: {
-    alignItems: 'center',
-    backgroundColor: '#FF3333',
-    paddingHorizontal: 24,
-    paddingVertical: 12,
-    borderRadius: 16,
-  },
-  modalStopIcon: {
-    width: 20,
-    height: 20,
-    borderRadius: 4,
-    backgroundColor: '#FFFFFF',
-  },
-  modalStopLabel: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: 'bold',
-    marginTop: 4,
-  },
-  modalHint: {
-    fontSize: 11,
-    textAlign: 'center',
-  },
+  circleContent: { alignItems: 'center', justifyContent: 'center' },
+  circleIconWrapDisconnected: { opacity: 0.7 },
+  circleIconWrapReady: { padding: 12, borderRadius: 40 },
+  circleTimer: { fontSize: 42, fontWeight: '700', fontVariant: ['tabular-nums'], letterSpacing: -1 },
+  circleStatus: { fontSize: 13, fontWeight: '600', marginTop: 4 },
+  circleSubStatus: { fontSize: 11, fontWeight: '400', marginTop: 2 },
+  recordingLabelRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 },
+  recordingDot: { width: 8, height: 8, borderRadius: 4 },
+  uploadIconOverlay: { marginTop: 8 },
+  waveContainer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 56, gap: 2 },
+  waveBar: { width: 5, borderRadius: 2.5, minHeight: 4 },
+  finishedCheckCircle: { width: 84, height: 84, borderRadius: 42, justifyContent: 'center', alignItems: 'center' },
+
+  pipelineContainer: { marginHorizontal: 20, marginTop: 12, borderRadius: 16, borderWidth: 1, padding: 16 },
+  pipelineTitle: { fontSize: 12, fontWeight: '700', marginBottom: 14, textTransform: 'uppercase', letterSpacing: 0.5, opacity: 0.6 },
+  pipelineRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  pipelineStep: { alignItems: 'center', flex: 1 },
+  pipelineCircle: { width: 36, height: 36, borderRadius: 18, borderWidth: 2, justifyContent: 'center', alignItems: 'center', marginBottom: 6 },
+  pipelineStepNumber: { fontSize: 12, fontWeight: '700' },
+  pipelineStepLabel: { fontSize: 9, fontWeight: '600', textAlign: 'center' },
+  pipelineConnector: { width: 16, height: 2, borderRadius: 1, marginTop: -20 },
+
+  infoBanner: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 20, marginTop: 8, padding: 12, borderRadius: 16, borderWidth: 1, gap: 10 },
+  infoBannerText: { fontSize: 12.5, fontWeight: '500', flex: 1, lineHeight: 18 },
+
+  completionBlock: { marginHorizontal: 20, marginTop: 12, borderRadius: 16, borderWidth: 1, padding: 16 },
+  completionRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, gap: 12 },
+  completionIconWrap: { width: 32, height: 32, borderRadius: 16, justifyContent: 'center', alignItems: 'center' },
+  completionLabel: { fontSize: 13, fontWeight: '500', flex: 1 },
+
+  demoBlock: { marginHorizontal: 20, marginTop: 16, padding: 16, borderWidth: 1, borderRadius: 14, borderStyle: 'dashed' },
+  demoHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 },
+  demoTitle: { fontSize: 14, fontWeight: '700' },
+  demoDesc: { fontSize: 12, lineHeight: 17, marginBottom: 12 },
+  demoBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 38, borderRadius: 19, gap: 6 },
+  demoBtnText: { fontSize: 12, fontWeight: '700' },
+
+  recentBlock: { marginHorizontal: 20, marginTop: 12, padding: 16, borderWidth: 1, borderRadius: 14 },
+  recentHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, paddingBottom: 10, borderBottomWidth: 0.5, borderBottomColor: 'rgba(128,128,128,0.15)' },
+  recentTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  recentTitle: { fontSize: 14, fontWeight: '700' },
+  recentEmpty: { alignItems: 'center', paddingVertical: 28, gap: 4 },
+  recentEmptyText: { fontSize: 14, fontWeight: '600', marginTop: 6 },
+  recentEmptySub: { fontSize: 11 },
+  recentItem: { borderBottomWidth: 0.5, paddingVertical: 12 },
+  recentItemMain: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  recentItemLeft: { flex: 1, marginRight: 8 },
+  recentItemTitle: { fontSize: 13, fontWeight: '600' },
+  recentItemMeta: { fontSize: 10, marginTop: 2 },
+  recentItemRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  recentBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 10 },
+  recentBadgeText: { fontSize: 9, fontWeight: '700' },
+  recentActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
+  recentActionBtn: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 10, borderWidth: 1, gap: 4 },
+  recentActionText: { fontSize: 10, fontWeight: '600' },
+
+  skeletonContainer: { paddingVertical: 8 },
+  skeletonItem: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 0.5, paddingVertical: 14 },
+  skeletonMain: { flex: 1 },
+  skeletonBar: { height: 12, borderRadius: 6 },
+  skeletonBadge: { width: 48, height: 20, borderRadius: 10 },
+
+  expandedContent: { marginTop: 8, padding: 10, borderRadius: 8 },
+  expandedSection: { marginBottom: 10 },
+  expandedSectionHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 },
+  expandedSectionTitle: { fontSize: 12, fontWeight: '700' },
+  expandedSectionBody: { fontSize: 11, lineHeight: 17 },
 });

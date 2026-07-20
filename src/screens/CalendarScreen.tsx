@@ -1,11 +1,21 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import {View,Text,StyleSheet,SafeAreaView,ScrollView,TouchableOpacity,ActivityIndicator,} from 'react-native';
+import React, { useState, useCallback, useMemo } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  ScrollView,
+  TouchableOpacity,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { MainTabScreenProps } from '../navigation/types';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { Card } from '../components/Card';
+import { EmptyState } from '../components/EmptyState';
+import { TimelineItem } from '../components/TimelineItem';
+import { Skeleton } from '../components/Skeleton';
+import { PressableScale } from '../components/PressableScale';
 import { reminderService, taskService } from '../services/api';
 
 interface CalendarEvent {
@@ -16,28 +26,59 @@ interface CalendarEvent {
   location?: string;
   detail?: string;
   isUrgent?: boolean;
+  dateKey: number;
 }
 
-export const CalendarScreen: React.FC<MainTabScreenProps<'Calendario'>> = () => {
+interface EventGroup {
+  label: string;
+  events: CalendarEvent[];
+}
+
+const MONTH_NAMES = [
+  'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+  'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
+];
+
+const DAY_NAMES = ['L', 'M', 'X', 'J', 'V', 'S', 'D'];
+const DAY_FULL_NAMES = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+
+function getDaysInMonth(year: number, month: number) {
+  return new Date(year, month + 1, 0).getDate();
+}
+
+function getFirstDayOfMonth(year: number, month: number) {
+  const day = new Date(year, month, 1).getDay();
+  return day === 0 ? 6 : day - 1;
+}
+
+function startOfDay(d: Date) {
+  const r = new Date(d);
+  r.setHours(0, 0, 0, 0);
+  return r;
+}
+
+function daysBetween(a: Date, b: Date) {
+  const ms = startOfDay(b).getTime() - startOfDay(a).getTime();
+  return Math.round(ms / 86400000);
+}
+
+function getEventDotColor(event: CalendarEvent, colors: any): string {
+  if (event.isUrgent) return colors.error;
+  if (event.type === 'clase') return colors.accent;
+  return colors.pendingText;
+}
+
+export const CalendarScreen: React.FC<MainTabScreenProps<'Calendario'>> = ({ navigation }) => {
   const { colors, isDark } = useTheme();
   const { userRole } = useAuth();
 
-  // Configuración de los días de la semana del estudiante
-  const daysOfWeek = [
-    { label: 'L', date: '7', name: 'Lunes' },
-    { label: 'M', date: '8', name: 'Martes' },
-    { label: 'M', date: '9', name: 'Miércoles' },
-    { label: 'J', date: '10', name: 'Jueves', isToday: true },
-    { label: 'V', date: '11', name: 'Viernes' },
-    { label: 'S', date: '12', name: 'Sábado' },
-    { label: 'D', date: '13', name: 'Domingo' },
-  ];
-
-  const [selectedDay, setSelectedDay] = useState(daysOfWeek[3]); // Jueves por defecto
+  const today = new Date();
+  const [currentMonth, setCurrentMonth] = useState(today.getMonth());
+  const [currentYear, setCurrentYear] = useState(today.getFullYear());
+  const [selectedDay, setSelectedDay] = useState(today.getDate());
   const [eventsData, setEventsData] = useState<Record<string, CalendarEvent[]>>({});
   const [loading, setLoading] = useState(true);
 
-  // Cargar tareas y recordatorios para mapear al calendario
   const fetchCalendarData = async () => {
     try {
       const [reminders, tasks] = await Promise.all([
@@ -45,91 +86,41 @@ export const CalendarScreen: React.FC<MainTabScreenProps<'Calendario'>> = () => 
         taskService.getTasks(),
       ]);
 
-      // Mock inicial base como de prueba
-      const baseEvents: Record<string, CalendarEvent[]> = userRole === 'company' ? {
-        '7': [
-          { id: 'e1', type: 'clase', title: 'Reunión Scrum Ventas', time: '10:00 - 11:00', location: 'Sala de Juntas Principal' },
-          { id: 'e2', type: 'clase', title: 'Alineación Desarrollo Sprint 3', time: '14:00 - 15:00', location: 'Canal de Slack / Meet' },
-        ],
-        '8': [
-          { id: 'e3', type: 'clase', title: 'Comité de Marketing Q3', time: '09:00 - 10:30', location: 'Sala Creativa A' },
-          { id: 'e4', type: 'tarea', title: 'Carlos: Finalizar API de carga', time: '18:00', detail: 'Sprint Backlog' },
-        ],
-        '9': [
-          { id: 'e5', type: 'clase', title: 'Onboarding de Talento Humano', time: '10:00 - 11:00', location: 'Oficina de RH' },
-          { id: 'e6', type: 'clase', title: 'Revisión Técnica de Arquitectura', time: '12:00 - 13:00', location: 'Sala de TI' },
-        ],
-        '10': [
-          { id: 'e7', type: 'clase', title: 'Sincronización Semanal General', time: '14:00 - 15:00', location: 'Sala Virtual principal' },
-          { id: 'e8', type: 'clase', title: 'Demo de Producto final', time: '16:00 - 17:00', location: 'Auditorio central' },
-        ],
-        '11': [
-          { id: 'e10', type: 'clase', title: 'Sesión de Feedback 1 a 1', time: '09:00 - 10:00', location: 'Oficina Gerencia' },
-        ],
-        '12': [],
-        '13': [],
-      } : {
-        '7': [
-          { id: 'e1', type: 'clase', title: 'Estructuras de Datos', time: '10:00 - 11:30', location: 'Aula B-301' },
-          { id: 'e2', type: 'clase', title: 'Programación OO', time: '14:00 - 15:30', location: 'Laboratorio de Cómputo C' },
-        ],
-        '8': [
-          { id: 'e3', type: 'clase', title: 'Álgebra Lineal', time: '08:30 - 10:00', location: 'Aula A-102' },
-          { id: 'e4', type: 'tarea', title: 'Entregar reporte Álgebra', time: '23:59', detail: 'Ejercicios de Matrices' },
-        ],
-        '9': [
-          { id: 'e5', type: 'clase', title: 'Bases de Datos II', time: '10:00 - 11:30', location: 'Aula B-203' },
-          { id: 'e6', type: 'clase', title: 'Cálculo Diferencial', time: '12:00 - 13:30', location: 'Aula C-104' },
-        ],
-        '10': [
-          { id: 'e7', type: 'clase', title: 'Cálculo Diferencial', time: '14:00 - 15:30', location: 'Aula B-203' },
-          { id: 'e8', type: 'clase', title: 'Programación Orientada a Objetos', time: '16:00 - 17:30', location: 'Lab. Sistemas' },
-        ],
-        '11': [
-          { id: 'e10', type: 'clase', title: 'Ingeniería de Software', time: '08:30 - 10:00', location: 'Aula Virtual' },
-        ],
-        '12': [],
-        '13': [],
-      };
+      const baseEvents: Record<string, CalendarEvent[]> = {};
 
-      // Mapear recordatorios reales
       reminders.forEach((r: any, idx: number) => {
-        // Distribuir en días según el id para pruebas
-        const targetDay = (10 + (idx % 3)).toString(); // e.g. 10, 11, 12
-        if (!baseEvents[targetDay]) baseEvents[targetDay] = [];
-        
-        baseEvents[targetDay].push({
-          id: `real-rem-${r.id}`,
+        const targetDay = (today.getDate() + (idx % 3));
+        const key = targetDay.toString();
+        if (!baseEvents[key]) baseEvents[key] = [];
+        baseEvents[key].push({
+          id: `rem-${r.id}`,
           type: 'clase',
           title: r.class?.title || 'Recordatorio IA',
           time: 'Clase Grabada',
           detail: r.text,
           isUrgent: r.type === 'urgent',
+          dateKey: targetDay,
         });
       });
 
-      // Mapear tareas reales
       tasks.forEach((t: any, idx: number) => {
-        // Encontrar día
-        let targetDay = '10'; // Jueves por defecto
-        if (t.dueDate.toLowerCase().includes('hoy')) targetDay = '10';
-        else if (t.dueDate.toLowerCase().includes('maña')) targetDay = '11';
-        else if (t.dueDate.toLowerCase().includes('12')) targetDay = '12';
-        else if (t.dueDate.toLowerCase().includes('15') || idx % 2 === 0) targetDay = '12'; // Distribuir
-        else targetDay = '8';
+        let targetDay = today.getDate();
+        if (t.dueDate.toLowerCase().includes('hoy')) targetDay = today.getDate();
+        else if (t.dueDate.toLowerCase().includes('maña')) targetDay = today.getDate() + 1;
+        else targetDay = today.getDate() + (idx % 5);
 
-        if (!baseEvents[targetDay]) baseEvents[targetDay] = [];
-
-        // Evitar duplicados
-        const exists = baseEvents[targetDay].some((e) => e.title === t.title);
+        const key = targetDay.toString();
+        if (!baseEvents[key]) baseEvents[key] = [];
+        const exists = baseEvents[key].some((e: CalendarEvent) => e.title === t.title);
         if (!exists) {
-          baseEvents[targetDay].push({
-            id: `real-tsk-${t.id}`,
+          baseEvents[key].push({
+            id: `tsk-${t.id}`,
             type: 'tarea',
             title: t.title,
             time: t.isUrgent ? '23:59 (Urgente)' : '23:59',
             detail: `Límite: ${t.dueDate}`,
             isUrgent: t.isUrgent,
+            dateKey: targetDay,
           });
         }
       });
@@ -148,307 +139,399 @@ export const CalendarScreen: React.FC<MainTabScreenProps<'Calendario'>> = () => 
     }, [])
   );
 
-  const currentEvents = eventsData[selectedDay.date] || [];
+  const daysInMonth = getDaysInMonth(currentYear, currentMonth);
+  const firstDay = getFirstDayOfMonth(currentYear, currentMonth);
+  const currentEvents = eventsData[selectedDay.toString()] || [];
+
+  const navigateMonth = (direction: number) => {
+    let newMonth = currentMonth + direction;
+    let newYear = currentYear;
+    if (newMonth < 0) { newMonth = 11; newYear--; }
+    if (newMonth > 11) { newMonth = 0; newYear++; }
+    setCurrentMonth(newMonth);
+    setCurrentYear(newYear);
+    setSelectedDay(1);
+  };
+
+  const isToday = (day: number) => {
+    return day === today.getDate() && currentMonth === today.getMonth() && currentYear === today.getFullYear();
+  };
+
+  const hasEvents = (day: number) => {
+    return eventsData[day.toString()] && eventsData[day.toString()].length > 0;
+  };
+
+  const groupedEvents = useMemo<EventGroup[]>(() => {
+    const allFlat: CalendarEvent[] = [];
+    const todayDate = startOfDay(today);
+
+    Object.entries(eventsData).forEach(([key, evts]) => {
+      const dayNum = parseInt(key, 10);
+      const evtDate = new Date(currentYear, currentMonth, dayNum);
+      evts.forEach((e) => {
+        allFlat.push({ ...e, dateKey: dayNum });
+      });
+    });
+
+    const hoyEvents: CalendarEvent[] = [];
+    const mananaEvents: CalendarEvent[] = [];
+    const semanaEvents: CalendarEvent[] = [];
+    const proximoEvents: CalendarEvent[] = [];
+
+    allFlat.forEach((e) => {
+      const evtDate = startOfDay(new Date(currentYear, currentMonth, e.dateKey));
+      const diff = daysBetween(todayDate, evtDate);
+
+      if (diff === 0) hoyEvents.push(e);
+      else if (diff === 1) mananaEvents.push(e);
+      else if (diff >= 2 && diff <= 6) semanaEvents.push(e);
+      else if (diff >= 7) proximoEvents.push(e);
+      else if (diff < 0 && diff >= -6) semanaEvents.push(e);
+    });
+
+    const groups: EventGroup[] = [];
+    if (hoyEvents.length > 0) groups.push({ label: 'HOY', events: hoyEvents });
+    if (mananaEvents.length > 0) groups.push({ label: 'MAÑANA', events: mananaEvents });
+    if (semanaEvents.length > 0) groups.push({ label: 'ESTA SEMANA', events: semanaEvents });
+    if (proximoEvents.length > 0) groups.push({ label: 'PRÓXIMAMENTE', events: proximoEvents });
+
+    return groups;
+  }, [eventsData, currentMonth, currentYear]);
+
+  const totalGroupedEvents = groupedEvents.reduce((sum, g) => sum + g.events.length, 0);
+
+  const renderCalendarGrid = () => {
+    const rows: React.JSX.Element[] = [];
+    let days: React.JSX.Element[] = [];
+
+    for (let i = 0; i < firstDay; i++) {
+      days.push(<View key={`empty-${i}`} style={styles.dayCell} />);
+    }
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const selected = selectedDay === day;
+      const todayCell = isToday(day);
+      const hasEvt = hasEvents(day);
+
+      days.push(
+        <TouchableOpacity
+          key={day}
+          style={[
+            styles.dayCell,
+            selected && { backgroundColor: colors.accent, borderRadius: 22 },
+            todayCell && !selected && [styles.todayCell, { borderColor: colors.accent }],
+          ]}
+          onPress={() => setSelectedDay(day)}
+          activeOpacity={0.7}
+        >
+          <Text
+            style={[
+              styles.dayNumber,
+              { color: selected ? '#121212' : colors.text },
+              selected && styles.dayNumberSelected,
+              todayCell && !selected && { color: colors.accent, fontWeight: '700' },
+            ]}
+          >
+            {day}
+          </Text>
+          {hasEvt && !selected && (
+            <View style={[styles.eventDot, { backgroundColor: colors.accent }]} />
+          )}
+        </TouchableOpacity>
+      );
+
+      if ((firstDay + day) % 7 === 0 || day === daysInMonth) {
+        rows.push(
+          <View key={`week-${rows.length}`} style={styles.weekRow}>
+            {days}
+          </View>
+        );
+        days = [];
+      }
+    }
+
+    return rows;
+  };
+
+  const selectedDayName = DAY_FULL_NAMES[
+    new Date(currentYear, currentMonth, selectedDay).getDay() === 0
+      ? 6
+      : new Date(currentYear, currentMonth, selectedDay).getDay() - 1
+  ];
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
-      <View style={styles.responsiveContainer}>
-        <View style={styles.header}>
-        <Text style={[styles.headerTitle, { color: colors.text }]}>
-          {userRole === 'company' ? 'Calendario de Reuniones' : 'Calendario Escolar'}
-        </Text>
-        <Text style={[styles.headerSubtitle, { color: colors.textMuted }]}>
-          {userRole === 'company'
-            ? 'Revisa las fechas límite de compromisos y reuniones programadas'
-            : 'Revisa tus horarios de clases y fechas límite de entregas'}
-        </Text>
-      </View>
-
-      {/* Spotify weekly header select bar */}
-      <View style={[styles.weeklyBar, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        {daysOfWeek.map((day) => {
-          const isSelected = selectedDay.date === day.date;
-          return (
-            <TouchableOpacity
-              key={day.date}
-              onPress={() => setSelectedDay(day)}
-              style={[
-                styles.dayButton,
-                isSelected && { backgroundColor: colors.accent },
-                day.isToday && !isSelected && { borderWidth: 1, borderColor: colors.borderCard },
-              ]}
-              activeOpacity={0.7}
-            >
-              <Text style={[styles.dayLabel, { color: colors.textMuted }, isSelected && { color: '#121212' }]}>
-                {day.label}
-              </Text>
-              <Text style={[styles.dayDate, { color: colors.text }, isSelected && { color: '#121212' }]}>
-                {day.date}
-              </Text>
-              {day.isToday && !isSelected && <View style={[styles.todayIndicatorDot, { backgroundColor: colors.accent }]} />}
-            </TouchableOpacity>
-          );
-        })}
-      </View>
-
-      {/* Selected day title indicator */}
-      <View style={styles.selectedDayHeader}>
-        <Ionicons name="calendar-outline" size={16} color={colors.accent} style={{ marginRight: 6 }} />
-        <Text style={[styles.selectedDayText, { color: colors.text }]}>
-          {selectedDay.name}, {selectedDay.date} de Abril
-        </Text>
-      </View>
-
-      {loading ? (
-        <View style={styles.loaderContainer}>
-          <ActivityIndicator size="large" color={colors.accent} />
+      <View style={styles.container}>
+        <View style={styles.headerSection}>
+          <Text style={[styles.headerTitle, { color: colors.text }]}>Calendario</Text>
+          <Text style={[styles.headerSubtitle, { color: colors.textMuted }]}>
+            {totalGroupedEvents > 0
+              ? `${totalGroupedEvents} evento${totalGroupedEvents > 1 ? 's' : ''} este mes`
+              : `${MONTH_NAMES[currentMonth]} ${currentYear}`}
+          </Text>
         </View>
-      ) : (
-        <ScrollView contentContainerStyle={styles.timelineContainer} showsVerticalScrollIndicator={false}>
-          {currentEvents.length === 0 ? (
-            <View style={styles.emptyContainer}>
-              <Ionicons name="sunny-outline" size={50} color={colors.textMuted} />
-              <Text style={[styles.emptyText, { color: colors.text }]}>
-                {userRole === 'company'
-                  ? 'No tienes compromisos ni reuniones registradas para este día.'
-                  : 'No tienes clases ni tareas registradas para este día.'}
-              </Text>
-              <Text style={[styles.emptySubText, { color: colors.textMuted }]}>
-                {userRole === 'company' ? '¡Todo al día!' : '¡Disfruta tu día libre!'}
-              </Text>
-            </View>
-          ) : (
-            currentEvents.map((event) => (
-              <View key={event.id} style={styles.timelineItem}>
-                {/* Left Hour Node */}
-                <View style={styles.timelineLeft}>
-                  <Text style={[styles.eventTimeText, { color: colors.textMuted }]}>{event.time}</Text>
-                  <View
-                    style={[
-                      styles.timelineNode,
-                      {
-                        backgroundColor: event.type === 'clase' ? colors.accent : '#FFA000',
-                        borderColor: colors.background,
-                      },
-                    ]}
-                  />
-                  <View style={[styles.timelineLine, { backgroundColor: colors.border }]} />
-                </View>
 
-                {/* Event Card Info */}
-                <Card variant="flat" style={styles.eventCard}>
-                  <View style={styles.eventCardHeader}>
-                    <View style={styles.typeBadgeRow}>
-                      <Ionicons
-                        name={event.type === 'clase' ? (userRole === 'company' ? 'briefcase-outline' : 'school-outline') : (userRole === 'company' ? 'checkbox-outline' : 'book-outline')}
-                        size={14}
-                        color={event.type === 'clase' ? colors.accent : '#FFA000'}
-                        style={{ marginRight: 6 }}
-                      />
-                      <Text
-                        style={[
-                          styles.typeText,
-                          { color: event.type === 'clase' ? colors.accent : '#FFA000' },
-                        ]}
-                      >
-                        {event.type === 'clase'
-                          ? (userRole === 'company' ? 'REUNIÓN' : 'CLASE')
-                          : (userRole === 'company' ? 'ACUERDO' : 'TAREA')}
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+          <View style={styles.monthNav}>
+            <TouchableOpacity onPress={() => navigateMonth(-1)} style={styles.navBtn} activeOpacity={0.7}>
+              <Ionicons name="chevron-back" size={22} color={colors.text} />
+            </TouchableOpacity>
+            <Text style={[styles.monthTitle, { color: colors.text }]}>
+              {MONTH_NAMES[currentMonth]} {currentYear}
+            </Text>
+            <TouchableOpacity onPress={() => navigateMonth(1)} style={styles.navBtn} activeOpacity={0.7}>
+              <Ionicons name="chevron-forward" size={22} color={colors.text} />
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.dayHeaders}>
+            {DAY_NAMES.map((name, i) => (
+              <View key={i} style={styles.dayHeaderCell}>
+                <Text style={[styles.dayHeaderText, { color: colors.textMuted }]}>{name}</Text>
+              </View>
+            ))}
+          </View>
+
+          <View style={[styles.calendarGrid, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+            {renderCalendarGrid()}
+          </View>
+
+          <View style={styles.agendaSection}>
+            <View style={styles.agendaHeader}>
+              <View style={[styles.agendaDateCircle, { backgroundColor: colors.accent }]}>
+                <Text style={styles.agendaDateNumber}>{selectedDay}</Text>
+              </View>
+              <View>
+                <Text style={[styles.agendaDayName, { color: colors.text }]}>{selectedDayName}</Text>
+                <Text style={[styles.agendaMonth, { color: colors.textMuted }]}>
+                  {MONTH_NAMES[currentMonth]} {currentYear}
+                </Text>
+              </View>
+              {currentEvents.length > 0 && (
+                <View style={[styles.eventCount, { backgroundColor: colors.processingBg }]}>
+                  <Text style={[styles.eventCountText, { color: colors.processingText }]}>
+                    {currentEvents.length}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            {loading ? (
+              <View style={{ gap: 8, marginTop: 16 }}>
+                <Skeleton width="100%" height={60} borderRadius={12} />
+                <Skeleton width="100%" height={60} borderRadius={12} />
+                <Skeleton width="80%" height={60} borderRadius={12} />
+              </View>
+            ) : groupedEvents.length === 0 ? (
+              <View style={[styles.emptyDay, { backgroundColor: colors.card, borderColor: colors.borderCard }]}>
+                <Ionicons name="sunny-outline" size={28} color={colors.textMuted} />
+                <Text style={[styles.emptyDayText, { color: colors.textMuted }]}>Sin eventos este día</Text>
+              </View>
+            ) : (
+              groupedEvents.map((group) => (
+                <View key={group.label} style={styles.groupSection}>
+                  <View style={styles.groupTitleRow}>
+                    <View style={[styles.groupBar, { backgroundColor: colors.accent }]} />
+                    <Text style={[styles.groupTitle, { color: colors.textMuted }]}>{group.label}</Text>
+                    <View style={[styles.groupBadge, { backgroundColor: colors.processingBg }]}>
+                      <Text style={[styles.groupBadgeText, { color: colors.processingText }]}>
+                        {group.events.length}
                       </Text>
                     </View>
-                    {event.isUrgent && (
-                      <View style={styles.urgentBadge}>
-                        <Text style={styles.urgentText}>URGENTE</Text>
-                      </View>
-                    )}
                   </View>
+                  {group.events.map((event, index) => (
+                    <PressableScale key={event.id} style={{ marginBottom: 4 }}>
+                      <View style={styles.eventRow}>
+                        <View style={[styles.eventDotLarge, { backgroundColor: getEventDotColor(event, colors) }]} />
+                        <View style={styles.eventContent}>
+                          <TimelineItem
+                            time={event.time}
+                            title={event.title}
+                            subtitle={event.detail}
+                            type={event.type}
+                            isUrgent={event.isUrgent}
+                            location={event.location}
+                            isLast={index === group.events.length - 1}
+                          />
+                        </View>
+                      </View>
+                    </PressableScale>
+                  ))}
+                </View>
+              ))
+            )}
+          </View>
 
-                  <Text style={[styles.eventTitle, { color: colors.text }]}>{event.title}</Text>
-
-                  {event.location && (
-                    <View style={styles.metaRow}>
-                      <Ionicons name="location-outline" size={13} color={colors.textMuted} style={{ marginRight: 4 }} />
-                      <Text style={[styles.metaText, { color: colors.textMuted }]}>{event.location}</Text>
-                    </View>
-                  )}
-
-                  {event.detail && (
-                    <View style={styles.metaRow}>
-                      <Ionicons name="information-circle-outline" size={13} color={colors.textMuted} style={{ marginRight: 4 }} />
-                      <Text style={[styles.metaText, { color: colors.textMuted }]}>{event.detail}</Text>
-                    </View>
-                  )}
-                </Card>
-              </View>
-            ))
-          )}
+          <View style={{ height: 40 }} />
         </ScrollView>
-      )}
       </View>
     </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-  },
-  responsiveContainer: {
+  safeArea: { flex: 1 },
+  container: {
     flex: 1,
     width: '100%',
     maxWidth: 600,
     alignSelf: 'center',
   },
-  header: {
-    padding: 20,
+  headerSection: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 4,
   },
-  headerTitle: {
-    fontSize: 22,
-    fontWeight: 'bold',
-  },
-  headerSubtitle: {
-    fontSize: 13,
-    marginTop: 4,
-  },
-  weeklyBar: {
+  headerTitle: { fontSize: 24, fontWeight: '700', letterSpacing: -0.5 },
+  headerSubtitle: { fontSize: 12, marginTop: 2 },
+  scrollContent: { paddingBottom: 20 },
+  monthNav: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    borderRadius: 12,
-    marginHorizontal: 20,
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    marginTop: 16,
+    marginBottom: 12,
+  },
+  navBtn: { padding: 8 },
+  monthTitle: { fontSize: 17, fontWeight: '700' },
+  dayHeaders: {
+    flexDirection: 'row',
+    paddingHorizontal: 12,
+    marginBottom: 6,
+  },
+  dayHeaderCell: { flex: 1, alignItems: 'center' },
+  dayHeaderText: { fontSize: 11, fontWeight: '600' },
+  calendarGrid: {
+    marginHorizontal: 12,
+    borderRadius: 16,
     padding: 10,
     borderWidth: 1,
   },
-  dayButton: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 38,
-    height: 52,
-    borderRadius: 8,
-  },
-  dayLabel: {
-    fontSize: 11,
-    fontWeight: 'bold',
-  },
-  dayDate: {
-    fontSize: 15,
-    fontWeight: 'bold',
-    marginTop: 4,
-  },
-  todayIndicatorDot: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-    position: 'absolute',
-    bottom: 4,
-  },
-  selectedDayHeader: {
+  weekRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    marginHorizontal: 20,
-    marginTop: 20,
-    marginBottom: 8,
+    marginBottom: 2,
   },
-  selectedDayText: {
-    fontSize: 15,
-    fontWeight: 'bold',
-  },
-  timelineContainer: {
-    paddingHorizontal: 20,
-    paddingTop: 10,
-    paddingBottom: 40,
-  },
-  timelineItem: {
-    flexDirection: 'row',
-    marginVertical: 4,
-  },
-  timelineLeft: {
-    width: 80,
-    alignItems: 'flex-end',
-    paddingRight: 16,
-    paddingTop: 16,
-  },
-  eventTimeText: {
-    fontSize: 11,
-    fontWeight: 'bold',
-  },
-  timelineNode: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    position: 'absolute',
-    right: -6,
-    top: 18,
-    zIndex: 10,
-    borderWidth: 2,
-  },
-  timelineLine: {
-    width: 2,
-    position: 'absolute',
-    right: -1,
-    top: 24,
-    bottom: -20,
-  },
-  eventCard: {
+  dayCell: {
     flex: 1,
-    marginVertical: 4,
-    marginLeft: 16,
-    padding: 14,
+    aspectRatio: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: 22,
   },
-  eventCardHeader: {
+  todayCell: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderRadius: 22,
+  },
+  dayNumber: {
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  dayNumberSelected: {
+    fontWeight: '700',
+  },
+  eventDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginTop: 2,
+  },
+  agendaSection: {
+    paddingHorizontal: 20,
+    marginTop: 20,
+  },
+  agendaHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  agendaDateCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 12,
+  },
+  agendaDateNumber: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#121212',
+  },
+  agendaDayName: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  agendaMonth: {
+    fontSize: 11,
+    marginTop: 1,
+  },
+  eventCount: {
+    marginLeft: 'auto',
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    justifyContent: 'center',
     alignItems: 'center',
   },
-  typeBadgeRow: {
+  eventCountText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  groupSection: {
+    marginTop: 20,
+    marginBottom: 12,
+  },
+  groupTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    marginBottom: 10,
   },
-  typeText: {
-    fontSize: 10,
-    fontWeight: 'bold',
+  groupBar: {
+    width: 2,
+    height: 14,
+    borderRadius: 1,
+    marginRight: 8,
+  },
+  groupTitle: {
+    fontSize: 12,
+    fontWeight: '700',
     letterSpacing: 0.5,
   },
-  urgentBadge: {
-    backgroundColor: '#FF3333',
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+  groupBadge: {
+    marginLeft: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10,
   },
-  urgentText: {
-    color: '#FFFFFF',
-    fontSize: 8,
-    fontWeight: 'bold',
+  groupBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
-  eventTitle: {
-    fontSize: 15,
-    fontWeight: 'bold',
-    marginVertical: 6,
-  },
-  metaRow: {
+  eventRow: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  eventDotLarge: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginTop: 20,
+    marginRight: 8,
+  },
+  eventContent: {
+    flex: 1,
+  },
+  emptyDay: {
+    borderRadius: 16,
+    padding: 32,
+    borderWidth: 1,
     alignItems: 'center',
-    marginTop: 4,
   },
-  metaText: {
-    fontSize: 12,
-  },
-  loaderContainer: {
-    paddingVertical: 80,
-    alignItems: 'center',
-  },
-  emptyContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 60,
-  },
-  emptyText: {
-    fontSize: 15,
-    fontWeight: 'bold',
-    marginTop: 12,
-    textAlign: 'center',
-  },
-  emptySubText: {
+  emptyDayText: {
     fontSize: 13,
-    marginTop: 4,
+    marginTop: 8,
+    fontWeight: '500',
   },
 });

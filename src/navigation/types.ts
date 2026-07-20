@@ -23,6 +23,7 @@ export type RootStackParamList = {
   MainTabs: NavigatorScreenParams<MainTabParamList>;
   ClassDetail: { classId: string; title: string };
   Profile: undefined;
+  CompanyAdmin: undefined;
 };
 
 // Props de navegación helper para ser consumidas directamente en las pantallas (screens)

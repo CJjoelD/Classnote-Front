@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,11 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../components/Toast';
 import { AuthStackScreenProps } from '../navigation/types';
 import { CustomButton } from '../components/CustomButton';
 import { CustomInput } from '../components/CustomInput';
@@ -20,6 +20,7 @@ import { Card } from '../components/Card';
 export const RegisterScreen: React.FC<AuthStackScreenProps<'Register'>> = ({ navigation }) => {
   const { register } = useAuth();
   const { theme, colors, toggleTheme, isDark } = useTheme();
+  const { toast: showToast } = useToast();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -59,28 +60,20 @@ export const RegisterScreen: React.FC<AuthStackScreenProps<'Register'>> = ({ nav
     return isValid;
   };
 
-  const handleRegister = async () => {
-    if (!validate()) return;
+  const handleRegister = useCallback(async () => {
+    if (!validate() || loading) return;
 
     setLoading(true);
     try {
       await register(name, email, password, selectedRole);
-      Alert.alert(
-        'Registro Exitoso',
-        selectedRole === 'company'
-          ? 'Tu cuenta corporativa ha sido creada y registrada con éxito. ¡Bienvenido a ClassNote Enterprise!'
-          : '¡Usuario registrado con éxito! Tu sesión ha sido iniciada.'
-      );
+      showToast('success', 'Cuenta creada. Sesión iniciada automáticamente.');
     } catch (error: any) {
-      const errorMessage = error.response?.data?.message || 'Hubo un error al crear la cuenta. Inténtalo más tarde.';
-      Alert.alert(
-        'Error de Registro',
-        errorMessage
-      );
+      const msg = error.response?.data?.message || 'Hubo un error al crear la cuenta. Inténtalo más tarde.';
+      showToast('error', msg);
     } finally {
       setLoading(false);
     }
-  };
+  }, [name, email, password, selectedRole, loading]);
 
   return (
     <KeyboardAvoidingView
@@ -175,7 +168,7 @@ export const RegisterScreen: React.FC<AuthStackScreenProps<'Register'>> = ({ nav
 
             <CustomInput
               label="Nombre completo"
-              placeholder="Anthony Gonzalez"
+              placeholder="Usuario "
               iconName="person-outline"
               value={name}
               onChangeText={(text) => {
